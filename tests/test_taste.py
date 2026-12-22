@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+import requests
 import respx
 from spotipy.exceptions import SpotifyException
 
@@ -188,6 +189,46 @@ class TestCachedSpotifyImport:
         monkeypatch.setattr(importer, "_import_sync", rate_limited)
         profile = await importer.import_profile()
         assert profile.artists == ("Coil",)
+
+    @pytest.mark.parametrize(
+        ("status", "body", "expected_log"),
+        [
+            (
+                400,
+                b'{"error": "invalid_grant", "error_description": "Refresh token expired"}',
+                "music-event-bot spotify-auth",
+            ),
+            (503, b"upstream unavailable", "Spotify sign-in failed"),
+        ],
+    )
+    async def test_refused_token_refresh_falls_back_to_cache(
+        self,
+        repository: EventRepository,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        status: int,
+        body: bytes,
+        expected_log: str,
+    ) -> None:
+        # Faked at the HTTP layer so spotipy raises its own exception type:
+        # SpotifyOauthError is not a SpotifyException, and an expired sign-in
+        # used to escape import_profile and stop the bot from starting.
+        from music_event_bot.taste.spotify import SpotifyTasteImporter
+
+        def refuse(self: requests.Session, url: str, **kwargs: Any) -> requests.Response:
+            response = requests.Response()
+            response.status_code = status
+            response.url = url
+            response._content = body
+            return response
+
+        monkeypatch.setattr(requests.Session, "post", refuse)
+        await repository.store_taste_preferences("artist", {"Coil"}, "spotify")
+        settings = _spotify_settings(tmp_path, spotify_refresh_hours=0)
+        profile = await SpotifyTasteImporter(settings, repository).import_profile()
+        assert profile.artists == ("Coil",)
+        assert expected_log in caplog.text
 
     async def test_successful_import_merges_and_persists(
         self, repository: EventRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -106,6 +106,7 @@ class SpotifyTasteImporter:
     async def import_profile(self) -> TasteProfile:
         from requests import RequestException
         from spotipy.exceptions import SpotifyException
+        from spotipy.oauth2 import SpotifyOauthError
 
         if not self.settings.spotify_configured:
             return TasteProfile()
@@ -124,6 +125,26 @@ class SpotifyTasteImporter:
                 return TasteProfile(artists=stored_artists, genres=stored_genres)
         try:
             imported = await asyncio.to_thread(self._import_sync)
+        except SpotifyOauthError as exc:
+            # A sibling of SpotifyException, not a subclass: refreshing the
+            # token fails here before any API call is made. Spotify expires
+            # refresh tokens six months after the user signed in, and using
+            # one does not extend it, so this happens on schedule.
+            if exc.error == "invalid_grant":
+                logger.error(
+                    "Spotify sign-in has expired or been revoked; continuing with %d "
+                    "cached artists. Run `music-event-bot spotify-auth`, update "
+                    "MUSICBOT_SPOTIFY_REFRESH_TOKEN, and restart the bot. Sign-ins last "
+                    "six months.",
+                    len(stored_artists),
+                )
+            else:
+                logger.warning(
+                    "Spotify sign-in failed (%s); continuing with %d cached artists",
+                    exc,
+                    len(stored_artists),
+                )
+            return TasteProfile(artists=stored_artists, genres=stored_genres)
         except (SpotifyException, RequestException) as exc:
             logger.warning(
                 "Spotify import failed (%s); continuing with %d cached artists",
