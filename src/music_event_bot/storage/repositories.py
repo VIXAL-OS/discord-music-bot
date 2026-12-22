@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiosqlite
 
 from music_event_bot.domain.geography import GeoPoint, haversine_miles
+from music_event_bot.domain.metros import Hub, venue_point
 from music_event_bot.domain.models import (
     DiscoveredEvent,
     EventRecord,
@@ -33,6 +35,9 @@ from music_event_bot.domain.venues import VenueAliases, VenueCoordinates, same_l
 from music_event_bot.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+# Sources where a person asked for that specific show.
+HUMAN_SOURCES = frozenset({"manual", "request"})
 
 
 def _now() -> datetime:
@@ -92,6 +97,35 @@ def _event_from_row(row: aiosqlite.Row) -> EventRecord:
         venue_latitude=row["venue_latitude"],
         venue_longitude=row["venue_longitude"],
     )
+
+
+def _same_run(first: EventRecord, second: EventRecord) -> bool:
+    """Whether two stops are close enough in time to be one tour."""
+    return (
+        first.starts_at is not None
+        and second.starts_at is not None
+        and abs((first.starts_at - second.starts_at).days) <= 120
+    )
+
+
+def _nearest_for_a_hub(
+    record: EventRecord, tour: Sequence[EventRecord], hubs: tuple[Hub, ...]
+) -> bool:
+    """Whether no other stop of the tour is nearer to one of the hubs."""
+
+    def reach(stop: EventRecord, hub: Hub) -> float | None:
+        return hub.distance_to(
+            venue_point(stop.venue_latitude, stop.venue_longitude, stop.location)
+        )
+
+    for hub in hubs:
+        own = reach(record, hub)
+        if own is not None and not any(
+            _same_run(record, stop) and (other := reach(stop, hub)) is not None and other < own
+            for stop in tour
+        ):
+            return True
+    return False
 
 
 class EventRepository:
@@ -225,7 +259,19 @@ class EventRepository:
                     canonical = await cursor.fetchone()
                     if canonical:
                         event_id = canonical["id"]
-                        if canonical["status"] in {
+                        # Someone asking for a stop the tour dedupe set aside
+                        # overrules it. Without this the request was matched to
+                        # the superseded row and quietly went nowhere.
+                        reopened = (
+                            canonical["status"] == EventStatus.SUPERSEDED.value
+                            and event.source_name in HUMAN_SOURCES
+                        )
+                        if reopened:
+                            await connection.execute(
+                                "UPDATE events SET status = ? WHERE id = ?",
+                                (desired_status.value, event_id),
+                            )
+                        if reopened or canonical["status"] in {
                             EventStatus.DISCOVERED.value,
                             EventStatus.PENDING_REVIEW.value,
                             EventStatus.INCOMPLETE.value,
@@ -497,7 +543,9 @@ class EventRepository:
             )
             return [_event_from_row(row) for row in await cursor.fetchall()]
 
-    async def dedupe_tour_events(self, home: GeoPoint, max_radius_miles: int) -> int:
+    async def dedupe_tour_events(
+        self, home: GeoPoint, max_radius_miles: int, hubs: tuple[Hub, ...] = ()
+    ) -> int:
         """Keep only the closest stop of each artist's tour among undecided events.
 
         Tours are grouped by normalized headliner (falling back to the
@@ -507,6 +555,9 @@ class EventRepository:
         the reviewer can catch a wrong pick. Guards: same-venue siblings are
         kept (multi-night runs), stops more than 120 days apart are separate
         engagements, and human-requested events are never touched.
+
+        Each hub also keeps its own nearest stop, so a Cleveland date is not
+        lost to a Pittsburgh one when members live near both.
 
         Siblings used to be deleted outright. Discovery then failed to find
         them by source id the next night and inserted them again as fresh
@@ -602,12 +653,13 @@ class EventRepository:
                     continue
                 if record.venue and normalize_text(record.venue) in kept_venues:
                     continue
-                same_tour = any(
-                    k.starts_at is not None
-                    and abs((record.starts_at - k.starts_at).days) <= 120
-                    for k in kept
-                )
-                if same_tour and distance(record) > nearest_kept:
+                if (
+                    any(_same_run(record, k) for k in kept)
+                    and distance(record) > nearest_kept
+                    and not _nearest_for_a_hub(
+                        record, [*anchors_by_key.get(key, []), *siblings], hubs
+                    )
+                ):
                     to_supersede.append(record.id)
         if to_supersede:
             async with self.database.connect() as connection:
@@ -619,8 +671,14 @@ class EventRepository:
                 await connection.commit()
         return len(to_supersede)
 
-    async def published_with_closer_pending(self, home: GeoPoint) -> list[tuple[str, str]]:
-        """Published events for which a strictly closer same-artist stop exists."""
+    async def published_with_closer_pending(
+        self, home: GeoPoint, hubs: tuple[Hub, ...] = ()
+    ) -> list[tuple[str, str]]:
+        """Published events for which a strictly closer same-artist stop exists.
+
+        A hub's own nearest stop is meant to be farther from home, so it is
+        not a mistake worth flagging.
+        """
         async with self.database.connect() as connection:
             cursor = await connection.execute(
                 "SELECT * FROM events WHERE status IN "
@@ -649,7 +707,7 @@ class EventRepository:
             others = [e for e in siblings if e.status is not EventStatus.PUBLISHED]
             for pub in published:
                 pub_distance = distance(pub)
-                if pub_distance is None:
+                if pub_distance is None or _nearest_for_a_hub(pub, siblings, hubs):
                     continue
                 closer = [
                     (other_distance, other)
@@ -928,6 +986,10 @@ class EventRepository:
                 SELECT p.event_id, p.announcement_message_id
                 FROM publications p JOIN events e ON e.id = p.event_id
                 WHERE p.announcement_message_id IS NOT NULL AND e.status = 'published'
+                UNION ALL
+                SELECT c.event_id, c.message_id
+                FROM announcement_copies c JOIN events e ON e.id = c.event_id
+                WHERE e.status = 'published'
                 """
             )
             return [
@@ -1209,6 +1271,36 @@ class EventRepository:
         if channel_id is not None:
             values["announcement_channel_id"] = str(channel_id)
         await self._update_publication(event_id, **values)
+
+    async def record_announcement_copy(
+        self, event_id: str, channel_id: int, message_id: int
+    ) -> None:
+        async with self.database.connect() as connection:
+            await connection.execute(
+                """
+                INSERT INTO announcement_copies(event_id, channel_id, message_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(event_id, channel_id) DO UPDATE SET
+                    message_id = excluded.message_id
+                """,
+                (event_id, str(channel_id), str(message_id), _now().isoformat()),
+            )
+            await connection.commit()
+
+    async def list_announcement_copies(self, event_id: str) -> tuple[tuple[int, int], ...]:
+        """(channel, message) of every silent copy of an event's announcement."""
+        async with self.database.connect() as connection:
+            cursor = await connection.execute(
+                """
+                SELECT channel_id, message_id FROM announcement_copies
+                WHERE event_id = ? ORDER BY channel_id
+                """,
+                (event_id,),
+            )
+            return tuple(
+                (int(row["channel_id"]), int(row["message_id"]))
+                for row in await cursor.fetchall()
+            )
 
     async def mark_published(self, event_id: str) -> None:
         now = _now().isoformat()

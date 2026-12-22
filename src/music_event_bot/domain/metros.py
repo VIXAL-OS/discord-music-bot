@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from music_event_bot.domain.geography import GeoPoint, haversine_miles
+from music_event_bot.domain.venues import address_city_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,30 @@ class Metro:
     key: str
     label: str
     center: GeoPoint
+    # Towns whose rooms belong to this metro, as "city, ST" (city casefolded).
+    # Only used to place a venue that arrived without coordinates.
+    towns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Hub:
+    """A second place the server covers alongside home.
+
+    Home stays the centre of everything: scoring, the travel radius, the
+    local channel. A hub only adds two things -- its nearest stop of a tour
+    survives next to home's, and the shows in its reach go to a channel of
+    their own, on top of the main one when they are local to home as well.
+    """
+
+    metro: Metro
+    channel_id: int | None = None
+
+    def distance_to(self, point: GeoPoint | None) -> float | None:
+        """Miles from the hub, or None when the point is out of its reach."""
+        if point is None:
+            return None
+        distance = haversine_miles(self.metro.center, point)
+        return distance if distance <= HUB_RADIUS_MILES else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,9 +57,41 @@ class TravelBand:
     radius_miles: int
 
 
+# How far a hub reaches: the same 75 miles that counts as local around home by
+# default. Shows inside both circles (Youngstown, New Castle) are announced in
+# both channels. Pittsburgh itself is ~83 miles from Akron-Canton, so its own
+# rooms stay out of the hub.
+HUB_RADIUS_MILES = 75
+
 METROS: tuple[Metro, ...] = (
     Metro("pittsburgh", "Pittsburgh", GeoPoint(40.4406, -79.9959)),
-    Metro("cleveland", "Cleveland", GeoPoint(41.4993, -81.6944)),
+    Metro(
+        "cleveland",
+        "Cleveland",
+        GeoPoint(41.4993, -81.6944),
+        towns=(
+            "cleveland, OH",
+            "cleveland heights, OH",
+            "east cleveland, OH",
+            "lakewood, OH",
+            "parma, OH",
+        ),
+    ),
+    Metro(
+        "akron-canton",
+        "Akron-Canton",
+        GeoPoint(40.9410, -81.4470),
+        towns=(
+            "akron, OH",
+            "barberton, OH",
+            "canton, OH",
+            "cuyahoga falls, OH",
+            "kent, OH",
+            "massillon, OH",
+            "north canton, OH",
+            "stow, OH",
+        ),
+    ),
     Metro("columbus", "Columbus", GeoPoint(39.9612, -82.9988)),
     Metro("buffalo", "Buffalo", GeoPoint(42.8864, -78.8784)),
     Metro("toronto", "Toronto", GeoPoint(43.6532, -79.3832)),
@@ -77,6 +134,29 @@ def travel_band(key: str) -> TravelBand:
         raise ValueError(
             f"Unknown travel band {key!r}; expected one of {', '.join(sorted(_BANDS_BY_KEY))}"
         ) from None
+
+
+def address_metro(location: str | None) -> Metro | None:
+    """The metro whose town an address names, or None.
+
+    State and city both have to match: Lakewood is in Colorado and New Jersey
+    too, and Canton in half the states there are.
+    """
+    city, state = address_city_state(location)
+    if city is None or state is None:
+        return None
+    town = f"{city}, {state}"
+    return next((candidate for candidate in METROS if town in candidate.towns), None)
+
+
+def venue_point(
+    latitude: float | None, longitude: float | None, location: str | None
+) -> GeoPoint | None:
+    """Where a venue is: its coordinates, else the centre of its town's metro."""
+    if latitude is not None and longitude is not None:
+        return GeoPoint(latitude, longitude)
+    named = address_metro(location)
+    return named.center if named is not None else None
 
 
 def nearest_metro(point: GeoPoint) -> Metro:

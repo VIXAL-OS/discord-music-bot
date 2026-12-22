@@ -9,6 +9,8 @@ from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from music_event_bot.domain.geography import CoverageCell, GeoPoint, generate_coverage_cells
+from music_event_bot.domain.metros import Hub
+from music_event_bot.domain.metros import metro as lookup_metro
 from music_event_bot.domain.normalization import normalize_genre, normalize_text
 
 
@@ -77,6 +79,14 @@ class Settings(BaseSettings):
     # codes. A venue with no coordinates whose address names another state
     # (Indianapolis, IN) is treated as regional. Widen this with the radius.
     local_states: str = "PA,OH,WV,MD"
+    # Extra metros the server covers alongside home, as a JSON object of metro
+    # key -> announcement channel ID, or null for no channel of its own:
+    # {"akron-canton": 123456789012345678}
+    # Each hub keeps its own nearest stop of a tour in review, where otherwise
+    # only the stop nearest home survives. With a channel, shows within reach
+    # of the hub that are not local to home are announced there, without role
+    # pings; with null they go to the regional channel as before.
+    hubs: str = "{}"
     # Rollout lever for per-user delivery. "off" is today's behaviour: events
     # ping the genre roles they map to. "shadow" additionally computes the
     # per-user mention list and logs what it would have sent, changing
@@ -142,6 +152,13 @@ class Settings(BaseSettings):
     # arcane.city is a whole-city Pittsburgh listing, so it is opt-in and subject
     # to the affinity gate rather than being trusted like a venue's own feed.
     arcane_city_enabled: bool = False
+    # The Beachland Ballroom and Tavern (Cleveland) publish no feed; this reads
+    # their show pages. Off by default because it is one venue's website.
+    beachland_enabled: bool = False
+    # SociableKIT "Facebook page events" widgets, for venues whose only listing
+    # is Facebook. JSON: embed ID -> "Venue, street, city, ST zip". The ID is in
+    # the iframe address on the venue's own events page.
+    facebook_widgets: str = "{}"
     # JSON object mapping a feed URL fragment (e.g. a hostname) to a default
     # location for single-venue calendars whose events omit venue/location:
     # {"poetrymillvale.com": "Poetry Lounge, 313 North Avenue, Millvale, PA"}
@@ -292,6 +309,7 @@ class Settings(BaseSettings):
         if self.publish_start_hour >= self.publish_end_hour:
             raise ValueError("publish_start_hour must be before publish_end_hour")
         _ = self.ticketmaster_cells
+        _ = self.hub_list
         return self
 
     @property
@@ -329,6 +347,19 @@ class Settings(BaseSettings):
         return frozenset(code.upper() for code in _csv(self.local_states))
 
     @property
+    def hub_list(self) -> tuple[Hub, ...]:
+        try:
+            raw = json.loads(self.hubs)
+        except json.JSONDecodeError as exc:
+            raise ValueError("hubs must be a JSON object") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("hubs must be a JSON object")
+        return tuple(
+            Hub(lookup_metro(str(key)), int(channel) if channel else None)
+            for key, channel in raw.items()
+        )
+
+    @property
     def calendar_urls(self) -> tuple[str, ...]:
         return _csv(self.ics_urls)
 
@@ -357,6 +388,22 @@ class Settings(BaseSettings):
             for fragment, location in raw.items()
             if str(fragment).strip() and str(location).strip()
         }
+
+    @property
+    def facebook_widget_map(self) -> dict[str, str]:
+        try:
+            raw = json.loads(self.facebook_widgets)
+        except json.JSONDecodeError as exc:
+            raise ValueError("facebook_widgets must be a JSON object") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("facebook_widgets must be a JSON object")
+        widgets = {str(embed).strip(): str(location).strip() for embed, location in raw.items()}
+        for embed, location in widgets.items():
+            if not embed.isdigit() or "," not in location:
+                raise ValueError(
+                    "facebook_widgets must map a numeric embed ID to 'Venue, address'"
+                )
+        return widgets
 
     @property
     def venue_address_map(self) -> dict[str, str]:

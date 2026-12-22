@@ -8,6 +8,7 @@ import pytest
 
 from music_event_bot.domain.blocklist import Blocklist
 from music_event_bot.domain.geography import GeoPoint
+from music_event_bot.domain.metros import Hub, metro
 from music_event_bot.domain.models import EventRecord, EventStatus, ScoreResult
 from music_event_bot.services.publishing import PublicationService
 
@@ -32,6 +33,8 @@ class FakePublicationGateway:
         self.announcement_error: Exception | None = None
         self.remove_calls: list[tuple[int | None, int | None, int | None]] = []
         self.remove_error: Exception | None = None
+        self.copy_updates: list[tuple[int | None, int, tuple[int, ...]]] = []
+        self.copy_error: Exception | None = None
 
     async def create_or_find_scheduled_event(self, event: EventRecord) -> int:
         self.scheduled_calls.append(event.id)
@@ -66,6 +69,19 @@ class FakePublicationGateway:
         )
         self.update_channels.append(channel_id)
         self.update_users.append(user_ids)
+
+    async def update_announcement(
+        self,
+        event: EventRecord,
+        scheduled_event_id: int | None,
+        announcement_message_id: int,
+        role_ids: tuple[int, ...],
+        channel_id: int | None = None,
+        user_ids: tuple[int, ...] = (),
+    ) -> None:
+        self.copy_updates.append((channel_id, announcement_message_id, role_ids))
+        if self.copy_error is not None:
+            raise self.copy_error
 
     async def remove_published_event(
         self,
@@ -1039,3 +1055,138 @@ async def test_unfollowing_survives_a_reseed_and_lowers_the_score(repository) ->
     assert weighted == {7: {"liturgy": -1}}
     # The positive-only view never sees it, so nothing treats it as a follow.
     assert await repository.list_user_taste("artist") == {}
+
+
+_HUB_CHANNEL = 502
+_AKRON_COORDS = (41.0849, -81.5160)
+_YOUNGSTOWN_COORDS = (41.1026, -80.6984)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coords", "location", "channels"),
+    [
+        (_AKRON_COORDS, None, [_HUB_CHANNEL]),
+        # No coordinates, placed by its town.
+        (None, "Mahall's, 13200 Madison Ave, Lakewood, OH 44107", [_HUB_CHANNEL]),
+        # Same town name, wrong state.
+        (None, "Some Hall, 1 Main St, Lakewood, CO 80226", [_REGIONAL_CHANNEL]),
+        (_TORONTO_COORDS, None, [_REGIONAL_CHANNEL]),
+        (_LOCAL_COORDS, None, [_MAIN_CHANNEL]),
+        # Westside Bowl, Youngstown: 63 miles from home, in reach of both.
+        (_YOUNGSTOWN_COORDS, None, [_MAIN_CHANNEL, _HUB_CHANNEL]),
+    ],
+)
+async def test_a_hub_gets_its_shows_and_shares_the_ones_near_home(
+    repository, complete_event, coords, location, channels
+) -> None:
+    event = await _approved_at(repository, complete_event, coords, "hub", location=location)
+    await repository.seed_genre_roles({"indie rock": 1})
+    gateway = FakePublicationGateway()
+
+    await _split_service(
+        repository,
+        gateway,
+        local_states=frozenset({"PA", "OH", "WV", "MD"}),
+        hubs=(Hub(metro("akron-canton"), _HUB_CHANNEL),),
+    ).publish(event.id)
+
+    assert gateway.announcement_channels == channels
+    # Only the main channel's card pings, never the copy.
+    assert [roles for _, roles, _ in gateway.announcement_calls] == [
+        (1,) if channel == _MAIN_CHANNEL else () for channel in channels
+    ]
+
+
+async def _published_in_both(repository, complete_event, gateway, suffix: str):
+    event = await _approved_at(repository, complete_event, _YOUNGSTOWN_COORDS, suffix)
+    await repository.seed_genre_roles({"indie rock": 1})
+    service = _split_service(
+        repository, gateway, hubs=(Hub(metro("akron-canton"), _HUB_CHANNEL),)
+    )
+    await service.publish(event.id)
+    return event, service
+
+
+@pytest.mark.asyncio
+async def test_both_cards_of_a_shared_show_are_tracked_edited_and_retracted(
+    repository, complete_event
+) -> None:
+    gateway = FakePublicationGateway()
+    event, service = await _published_in_both(repository, complete_event, gateway, "shared")
+
+    # RSVP buttons come back on both cards after a restart.
+    registered = await repository.list_announcement_registrations()
+    assert registered == [(event.id, 8001), (event.id, 8001)]
+
+    await service.update_existing(event.id)
+    assert (gateway.update_channels, gateway.copy_updates) == (
+        [_MAIN_CHANNEL],
+        [(_HUB_CHANNEL, 8001, ())],
+    )
+
+    # A copy deleted by hand does not make later edits fail.
+    gateway.copy_error = RuntimeError("Unknown Message")
+    await service.update_existing(event.id)
+    assert gateway.update_channels == [_MAIN_CHANNEL, _MAIN_CHANNEL]
+
+    await service.retract(event.id, reviewer_id=42)
+    assert gateway.remove_calls == [(None, 8001, _HUB_CHANNEL), (7001, 8001, _MAIN_CHANNEL)]
+
+
+@pytest.mark.asyncio
+async def test_retrying_after_a_failed_copy_does_not_repost_the_first_card(
+    repository, complete_event
+) -> None:
+    class HubRefuses(FakePublicationGateway):
+        refuse = True
+
+        async def create_or_find_announcement(
+            self, event, roles, scheduled, channel=None, users=()
+        ):
+            if channel == _HUB_CHANNEL and self.refuse:
+                raise PermissionError("Missing Access")
+            return await super().create_or_find_announcement(
+                event, roles, scheduled, channel, users
+            )
+
+    gateway = HubRefuses()
+    with pytest.raises(PermissionError):
+        await _published_in_both(repository, complete_event, gateway, "refused")
+    (failed,) = await repository.list_events(EventStatus.PUBLISH_FAILED)
+
+    gateway.refuse = False
+    service = _split_service(
+        repository, gateway, hubs=(Hub(metro("akron-canton"), _HUB_CHANNEL),)
+    )
+    await service.publish(failed.id)
+    await service.publish(failed.id)
+
+    assert gateway.announcement_channels == [_MAIN_CHANNEL, _HUB_CHANNEL]
+
+
+@pytest.mark.asyncio
+async def test_a_hub_without_a_channel_leaves_its_shows_in_the_regional_one(
+    repository, complete_event
+) -> None:
+    event = await _approved_at(repository, complete_event, _AKRON_COORDS, "hub-null")
+    gateway = FakePublicationGateway()
+
+    await _split_service(repository, gateway, hubs=(Hub(metro("akron-canton")),)).publish(event.id)
+
+    assert gateway.announcement_channels == [_REGIONAL_CHANNEL]
+
+
+@pytest.mark.asyncio
+async def test_editing_a_card_in_a_hub_channel_never_adds_role_pings(
+    repository, complete_event
+) -> None:
+    event = await _approved_at(repository, complete_event, _AKRON_COORDS, "hub-edit")
+    await repository.seed_genre_roles({"indie rock": 1})
+    service = _split_service(
+        repository, FakePublicationGateway(), hubs=(Hub(metro("akron-canton"), _HUB_CHANNEL),)
+    )
+
+    routing = await service._routing_for(event, channel_id=_HUB_CHANNEL)
+
+    assert (routing.channel_id, routing.role_ids) == (_HUB_CHANNEL, ())

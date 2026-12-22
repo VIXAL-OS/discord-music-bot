@@ -422,12 +422,14 @@ class DiscoveryOrchestrator:
         if borrowed:
             logger.info("Borrowed venue coordinates for %d events", borrowed)
         deduped = await self.repository.dedupe_tour_events(
-            self.settings.home_point, self.settings.max_travel_radius_miles
+            self.settings.home_point,
+            self.settings.max_travel_radius_miles,
+            self.settings.hub_list,
         )
         if deduped:
             logger.info("Tour dedupe superseded %d farther sibling events", deduped)
         closer_pending = await self.repository.published_with_closer_pending(
-            self.settings.home_point
+            self.settings.home_point, self.settings.hub_list
         )
         for published_title, closer_title in closer_pending:
             logger.warning(

@@ -8,8 +8,9 @@ import pytest
 
 from music_event_bot.app import Application
 from music_event_bot.config import Settings
+from music_event_bot.discord import publishing as publishing_module
 from music_event_bot.discord.bot import MusicEventDiscordBot
-from music_event_bot.discord.publishing import event_embed
+from music_event_bot.discord.publishing import DiscordPublicationGateway, event_embed
 from music_event_bot.domain.blocklist import Blocklist
 from music_event_bot.domain.models import EventRecord, EventStatus
 
@@ -656,3 +657,57 @@ def test_help_explains_that_following_does_not_widen_matching() -> None:
     text = _profile_bot(None)._help_text(reviewer=False)
     assert "does **not** widen" in text
     assert "catch-up" in text
+
+
+def test_help_lists_a_hub_channel_even_without_a_regional_one() -> None:
+    text = _profile_bot(None, hubs='{"akron-canton": 7}')._help_text(reviewer=False)
+    assert "<#7>" in text
+    assert "Akron-Canton" in text
+
+
+@pytest.mark.asyncio
+async def test_an_rsvp_is_carried_to_the_other_channels_card(monkeypatch) -> None:
+    edits: list[tuple[int, int, str]] = []
+
+    class Channel:
+        def __init__(self, channel_id: int) -> None:
+            self.id = channel_id
+
+        def get_partial_message(self, message_id: int) -> Any:
+            async def edit(*, embed: Any) -> None:
+                if message_id == 99:
+                    raise TypeError("gone")
+                edits.append((self.id, message_id, embed.fields[-1].value))
+
+            return SimpleNamespace(edit=edit)
+
+    class Repository:
+        copies: tuple[tuple[int, int], ...] = ((7, 71), (8, 99))
+
+        async def list_announcement_copies(self, event_id: str) -> Any:
+            return self.copies
+
+        async def get_publication(self, event_id: str) -> Any:
+            return {"announcement_message_id": "11", "announcement_channel_id": None}
+
+    monkeypatch.setattr(publishing_module.discord, "TextChannel", Channel)
+    bot = SimpleNamespace(repository=Repository(), get_channel=Channel)
+    gateway = DiscordPublicationGateway(
+        cast(Any, bot), Settings(_env_file=None, announcement_channel_id=1)
+    )
+    groups = {"going": ["Avery"]}
+
+    # Clicked in the hub channel: the main card follows, a dead copy is skipped.
+    await gateway.refresh_other_cards(_record(), groups, 71)
+    assert edits == [(1, 11, "**Going (1)**: Avery")]
+
+    # Clicked in the main channel: the copy follows.
+    edits.clear()
+    await gateway.refresh_other_cards(_record(), groups, 11)
+    assert edits == [(7, 71, "**Going (1)**: Avery")]
+
+    # A show with one card costs no extra edit.
+    Repository.copies = ()
+    edits.clear()
+    await gateway.refresh_other_cards(_record(), groups, 11)
+    assert edits == []

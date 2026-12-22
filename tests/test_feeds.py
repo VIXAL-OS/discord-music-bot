@@ -317,3 +317,16 @@ async def test_flyer_titles_are_cleaned_only_for_opted_in_feeds(
     untouched = await CalendarSource((str(local),)).discover(discovery_window)
     assert untouched[0].title.startswith("JULY 11TH 7PM DRUSKY")
     assert untouched[0].starts_at is not None and untouched[0].starts_at.hour == 7
+
+
+@pytest.mark.asyncio
+async def test_calendar_category_that_is_itself_a_list(discovery_window, tmp_path: Path) -> None:
+    calendar_file = tmp_path / "bowl.ics"
+    calendar_file.write_bytes(
+        b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:1\r\n"
+        b"DTSTART:20260721T000000Z\r\nSUMMARY:Temple Witch\r\n"
+        b"CATEGORIES:Hard Rock, Punk, and Heavy Metal,Live Music\r\n"
+        b"END:VEVENT\r\nEND:VCALENDAR\r\n",
+    )
+    (event,) = await CalendarSource((str(calendar_file),)).discover(discovery_window)
+    assert event.genres == ("Hard Rock", "Punk", "Heavy Metal", "Live Music")

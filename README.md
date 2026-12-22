@@ -144,6 +144,7 @@ Every setting uses the `MUSICBOT_` prefix. See `.env.example` for the full list.
 | `MUSICBOT_LOCAL_RADIUS_MILES` | Local/regional boundary in miles (default 75). Venues with no coordinates are judged by their address: a town in the metro roster by its distance, otherwise a state outside `MUSICBOT_LOCAL_STATES` is regional, and anything else counts as local |
 | `MUSICBOT_VENUE_COORDINATES_PATH` | Verified venue pins (default `config/venue-coordinates.json`). Exact normalized venue name and matching locality are required; checked pins repair stored events at startup and apply before distance filtering on every discovery source. Raw source payloads remain unchanged. |
 | `MUSICBOT_LOCAL_STATES` | Postal codes of the states with any ground inside the local radius (default `PA,OH,WV,MD`). Widen it if you widen the radius |
+| `MUSICBOT_HUBS` | Extra metros to cover alongside home, as JSON: metro key to channel ID, or `null` for no channel of its own, e.g. `{"akron-canton": 123456789012345678}`. Each hub reaches 75 miles and keeps its own nearest stop of a tour, where otherwise only the stop nearest home survives. Its shows go to its channel with no role ping. A show that is also local to home is posted in both channels, and only the main one pings; RSVPs, edits and retractions apply to both cards. Metro keys are in `domain/metros.py`. Default `{}` |
 | `MUSICBOT_PERSONAL_DELIVERY` | Per-user delivery rollout: `off` (role pings), `shadow` (log what per-user mentions would send), `on` (mentions replace role pings). Default `off` |
 | `MUSICBOT_DEFAULT_DAILY_PING_CAP` | Ping budget a seeded profile starts with (default 5); overflow queues for the daily catch-up post |
 | `MUSICBOT_RESERVED_PING_SLOTS` | Tail of each daily cap reserved for shows featuring an act the member follows (default 2); 0 disables it |
@@ -260,7 +261,11 @@ One of the configured feeds is the bot's **own** output calendar ("Pittsburgh He
 
 RSS/Atom is accepted only when entries expose structured event fields such as `event_start`, `dtstart`, `venue`, and `location`. The feed publication date is **not** treated as the show date. Missing fields produce an `incomplete` review card.
 
-`MUSICBOT_SQUARESPACE_URLS` accepts Squarespace event-collection URLs (e.g. `https://venue.example/events`) for venues that publish structured JSON but no ICS/RSS — the bot fetches `?format=json` and reads titles, epoch dates, locations, and images from the collection items. The site's own title is used as the venue name. Like the other curated feeds, Squarespace events bypass the affinity gate.
+`MUSICBOT_SQUARESPACE_URLS` accepts Squarespace event-collection URLs (e.g. `https://venue.example/events`) for venues that publish structured JSON but no ICS/RSS — the bot fetches `?format=json` and reads titles, epoch dates, locations, images, and the text of each event's page, which is usually the only place a genre is named. The site's own title is used as the venue name. Like every automated source, these events must clear the affinity gate.
+
+`MUSICBOT_FEED_VENUE_DEFAULTS` and `MUSICBOT_FEED_TITLE_CLEANUP` apply to Squarespace collections as well as calendars. Set a default for any venue whose events carry no address: without a town the show is announced as local, role pings included.
+
+`MUSICBOT_BEACHLAND_ENABLED=true` reads the Beachland Ballroom and Tavern (Cleveland) from their website, which has no feed. `MUSICBOT_FACEBOOK_WIDGETS` covers venues that list shows only on Facebook but embed that list on their own site through a SociableKIT widget: map the number in the widget's iframe address to the venue, e.g. `{"55840": "The Auricle, 201 Cleveland Ave NW, Canton, OH 44702"}`. Flyers are left out, because Facebook's image links expire.
 
 ### Spotify (optional)
 
@@ -295,6 +300,8 @@ The importer requests `user-top-read` and `user-library-read` and merges three a
 3. **Liked Songs**: every artist with at least `MUSICBOT_SPOTIFY_LIKED_ARTIST_MIN_TRACKS` saved tracks (default 12, roughly an album's worth). Only the track's primary artist is counted, so features do not inflate totals.
 
 Because a full import walks the entire Liked Songs library (potentially hundreds of requests), the imported artists and genres are persisted in the `taste_preferences` table and reused for `MUSICBOT_SPOTIFY_REFRESH_HOURS` (default 24) between imports. The cache is merge-only — past favorites are never dropped — and any import failure, including Spotify rate limiting, falls back to the cached profile instead of blocking startup.
+
+Spotify refresh tokens [expire six months after you sign in](https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration), and using one does not extend it. Once it expires the bot keeps running on the cached profile and logs an error on each import attempt; re-run `spotify-auth`, update `MUSICBOT_SPOTIFY_REFRESH_TOKEN`, and restart to resume imports.
 
 A refresh token issued before the Liked Songs import only carries `user-top-read`; the importer logs a warning and continues with top artists/tracks until `spotify-auth` is re-run. Spotify has deprecated artist genre metadata, so genre arrays may be empty; artist affinity still works when that happens. OAuth tokens are cached only in memory.
 

@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 from music_event_bot.domain.geography import GeoPoint
+from music_event_bot.domain.metros import Hub, metro
 from music_event_bot.domain.models import EventStatus, ScoreResult, TasteProfile
 from music_event_bot.storage.database import Database
 from music_event_bot.storage.migrations import LATEST_SCHEMA_VERSION, MIGRATIONS
@@ -682,3 +683,99 @@ async def test_rsvp_reminder_queries(repository, complete_event) -> None:
 
     await repository.mark_reminder_sent(event.id)
     assert await repository.list_events_needing_reminder(now, now + timedelta(hours=25)) == []
+
+
+_AKRON_CANTON = (Hub(metro("akron-canton")),)
+
+
+async def _tour(repository, complete_event, *stops):
+    for suffix, venue, location, coords in stops:
+        latitude, longitude = coords or (None, None)
+        await repository.upsert_discovered(
+            _tour_stop(
+                complete_event,
+                f"hub-{suffix}",
+                f"Man Man at {venue}",
+                venue,
+                location=location,
+                venue_latitude=latitude,
+                venue_longitude=longitude,
+            ),
+            _ARTIST_MATCH_SCORE,
+        )
+
+
+async def _pending_venues(repository) -> set[str | None]:
+    return {event.venue for event in await repository.list_events(EventStatus.PENDING_REVIEW)}
+
+
+_PGH_STOP = ("pgh", "Mr Smalls", "Millvale, PA 15209", (40.48, -79.97))
+_CLE_STOP = ("cle", "Grog Shop", "Cleveland Heights, OH 44106", (41.51, -81.58))
+_AKRON_STOP = ("akr", "Musica", "Akron, OH 44308", (41.085, -81.516))
+_TORONTO_STOP = ("tor", "Dance Cave", "Toronto, ON", (43.665, -79.41))
+
+
+@pytest.mark.asyncio
+async def test_a_hub_keeps_its_own_nearest_tour_stop(repository, complete_event) -> None:
+    await _tour(repository, complete_event, _PGH_STOP, _CLE_STOP, _AKRON_STOP, _TORONTO_STOP)
+
+    assert await repository.dedupe_tour_events(_HOME, 350, _AKRON_CANTON) == 2
+    assert await _pending_venues(repository) == {"Mr Smalls", "Musica"}
+    assert await repository.dedupe_tour_events(_HOME, 350, _AKRON_CANTON) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hub_places_a_coordless_stop_by_its_town(repository, complete_event) -> None:
+    coordless = ("lkw", "Mahall's", "13200 Madison Ave, Lakewood, OH 44107", None)
+    await _tour(repository, complete_event, _PGH_STOP, coordless)
+
+    assert await repository.dedupe_tour_events(_HOME, 350, _AKRON_CANTON) == 0
+    assert await repository.dedupe_tour_events(_HOME, 350) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_approved_home_stop_does_not_retire_the_hubs(
+    repository, complete_event
+) -> None:
+    await _tour(repository, complete_event, _PGH_STOP, _AKRON_STOP, _TORONTO_STOP)
+    home_stop = next(
+        event
+        for event in await repository.list_events(EventStatus.PENDING_REVIEW)
+        if event.venue == "Mr Smalls"
+    )
+    await repository.approve(home_stop.id, reviewer_id=1)
+
+    assert await repository.dedupe_tour_events(_HOME, 350, _AKRON_CANTON) == 1
+    assert await _pending_venues(repository) == {"Musica"}
+
+
+@pytest.mark.asyncio
+async def test_a_published_hub_stop_is_not_flagged_as_a_mistake(
+    repository, complete_event
+) -> None:
+    await _tour(repository, complete_event, _PGH_STOP, _AKRON_STOP)
+    async with repository.database.connect() as connection:
+        await connection.execute("UPDATE events SET status = 'published' WHERE venue = 'Musica'")
+        await connection.commit()
+
+    assert len(await repository.published_with_closer_pending(_HOME)) == 1
+    assert await repository.published_with_closer_pending(_HOME, _AKRON_CANTON) == []
+
+
+@pytest.mark.asyncio
+async def test_asking_for_a_superseded_stop_reopens_it(repository, complete_event) -> None:
+    stored = await repository.upsert_discovered(complete_event, ScoreResult(score=10, reasons=()))
+    async with repository.database.connect() as connection:
+        await connection.execute("UPDATE events SET status = 'superseded'")
+        await connection.commit()
+
+    # Another feed carrying the same show changes nothing.
+    other = replace(complete_event, source_name="ics", source_event_id="feed-copy")
+    ignored = await repository.upsert_discovered(other, ScoreResult(score=10, reasons=()))
+    assert ignored.event.status is EventStatus.SUPERSEDED
+
+    asked = replace(complete_event, source_name="manual", source_event_id="asked")
+    reopened = await repository.upsert_discovered(asked, ScoreResult(score=10, reasons=()))
+
+    assert (reopened.event.id, reopened.created) == (stored.event.id, False)
+    assert reopened.event.status is EventStatus.PENDING_REVIEW

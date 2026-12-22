@@ -89,3 +89,6 @@ class RsvpView(discord.ui.View):
         await interaction.response.edit_message(
             embed=announcement_embed(event, groups), view=self
         )
+        await self.bot.gateway.refresh_other_cards(
+            event, groups, interaction.message.id if interaction.message else None
+        )

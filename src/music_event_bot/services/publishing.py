@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from music_event_bot.domain.blocklist import Blocklist
 from music_event_bot.domain.geography import GeoPoint, haversine_miles
-from music_event_bot.domain.metros import METROS
+from music_event_bot.domain.metros import METROS, Hub, address_metro, venue_point
 from music_event_bot.domain.models import EventRecord, EventStatus
 from music_event_bot.domain.venues import address_city_state
 from music_event_bot.services.delivery import (
@@ -61,6 +61,16 @@ class PublicationGateway(Protocol):
         user_ids: tuple[int, ...] = (),
     ) -> None: ...
 
+    async def update_announcement(
+        self,
+        event: EventRecord,
+        scheduled_event_id: int | None,
+        announcement_message_id: int,
+        role_ids: tuple[int, ...],
+        channel_id: int | None = None,
+        user_ids: tuple[int, ...] = (),
+    ) -> None: ...
+
     async def remove_published_event(
         self,
         scheduled_event_id: int | None,
@@ -82,6 +92,7 @@ class PublicationService:
         home: GeoPoint | None = None,
         local_radius_miles: int = 0,
         local_states: frozenset[str] | None = None,
+        hubs: tuple[Hub, ...] = (),
         personal_delivery: str = "off",
         bucket_roles: dict[str, int] | None = None,
         timezone: ZoneInfo | None = None,
@@ -102,6 +113,15 @@ class PublicationService:
         # States with some ground inside local_radius_miles. None skips the
         # state test, leaving only the metro roster to judge coordless venues.
         self.local_states = local_states
+        # Second metros with a channel of their own. A show local to home as
+        # well goes to both. Without a channel a hub's shows stay regional.
+        self.hubs = tuple(hub for hub in hubs if hub.channel_id is not None)
+        # Channels that never carry role pings.
+        self._quiet_channels = frozenset(
+            channel
+            for channel in (self.regional_channel_id, *(hub.channel_id for hub in self.hubs))
+            if channel is not None
+        )
         # Shadow mode: work out the per-user mention list and log it without
         # sending it, so the flip can be measured against a week of real
         # announcements before anyone's notifications change.
@@ -224,8 +244,54 @@ class PublicationService:
             )
         return replace(routing, role_ids=(), user_ids=pinged)
 
-    def _is_regional(self, event: EventRecord) -> bool:
-        if self.regional_channel_id is None or self.home is None or self.local_radius_miles <= 0:
+    def _away_channel(self, event: EventRecord) -> int | None:
+        """The channel for a show that is not local to home, None if it is.
+
+        The nearest hub in reach wins, then the regional channel. None also
+        when neither is configured, which keeps everything in one channel.
+        """
+        if not self._quiet_channels or not self._is_distant(event):
+            return None
+        point = venue_point(event.venue_latitude, event.venue_longitude, event.location)
+        in_reach = [
+            (distance, hub.channel_id)
+            for hub in self.hubs
+            if (distance := hub.distance_to(point)) is not None
+        ]
+        if in_reach:
+            return min(in_reach, key=lambda item: item[0])[1]
+        return self.regional_channel_id
+
+    def _copy_channels(self, event: EventRecord, primary: int | None) -> tuple[int, ...]:
+        """Hub channels that get a silent copy beside the primary announcement.
+
+        Youngstown is a drive from both Pittsburgh and Akron, so its shows
+        belong in both channels. Only the primary card can ping: a member who
+        reads both would otherwise be notified twice for one show.
+        """
+        point = venue_point(event.venue_latitude, event.venue_longitude, event.location)
+        channels = [
+            hub.channel_id
+            for hub in self.hubs
+            if hub.channel_id not in (None, primary) and hub.distance_to(point) is not None
+        ]
+        return tuple(dict.fromkeys(channels))
+
+    async def _post_copies(
+        self, event: EventRecord, scheduled_event_id: int | None, primary: int | None
+    ) -> None:
+        copies = await self.repository.list_announcement_copies(event.id)
+        posted = {channel for channel, _ in copies}
+        for channel_id in self._copy_channels(event, primary):
+            if channel_id in posted:
+                continue
+            message_id = await self.gateway.create_or_find_announcement(
+                event, (), scheduled_event_id, channel_id
+            )
+            await self.repository.record_announcement_copy(event.id, channel_id, message_id)
+
+    def _is_distant(self, event: EventRecord) -> bool:
+        if self.home is None or self.local_radius_miles <= 0:
             return False
         if event.venue_latitude is None or event.venue_longitude is None:
             return self._address_is_distant(event.location)
@@ -251,6 +317,9 @@ class PublicationService:
         city, state = address_city_state(location)
         if state is None:
             return False
+        named = address_metro(location)
+        if named is not None:
+            return haversine_miles(self.home, named.center) > self.local_radius_miles
         for metro in METROS:
             if city == metro.label.casefold():
                 return haversine_miles(self.home, metro.center) > self.local_radius_miles
@@ -266,14 +335,12 @@ class PublicationService:
         boundary weeks after publication, but the message cannot move with
         it, and a card posted silently must not gain a role ping on edit.
         """
-        if channel_id is not None and self.regional_channel_id is not None:
-            regional = channel_id == self.regional_channel_id
+        if channel_id is not None:
+            away = channel_id if channel_id in self._quiet_channels else None
         else:
-            regional = self._is_regional(event)
-        if regional:
-            return AnnouncementRouting(
-                channel_id if channel_id is not None else self.regional_channel_id, (), True
-            )
+            away = self._away_channel(event)
+        if away is not None:
+            return AnnouncementRouting(away, (), True)
         return AnnouncementRouting(
             channel_id if channel_id is not None else self.announcement_channel_id,
             await self._roles_for(event),
@@ -316,15 +383,17 @@ class PublicationService:
 
                 announcement_id = publication.get("announcement_message_id")
                 if announcement_id:
-                    announcement_message_id = int(announcement_id)
+                    stored = publication.get("announcement_channel_id")
+                    primary = int(stored) if stored else self.announcement_channel_id
                 else:
                     routing = await self._personal_routing(
                         event, await self._routing_for(event)
                     )
                     if routing.is_regional:
                         logger.info(
-                            "Announcing %r in the regional channel without role pings",
+                            "Announcing %r in channel %s without role pings",
                             event.title,
+                            routing.channel_id,
                         )
                     announcement_message_id = await self.gateway.create_or_find_announcement(
                         event,
@@ -336,7 +405,12 @@ class PublicationService:
                     await self.repository.record_announcement(
                         event_id, announcement_message_id, routing.channel_id
                     )
+                    primary = routing.channel_id
 
+                # A failed copy fails the publication so the reason reaches the
+                # review card. Retry is safe: the first card is already on
+                # record and is not posted again.
+                await self._post_copies(event, scheduled_event_id, primary)
                 await self.repository.mark_published(event_id)
             except Exception as exc:
                 await self.repository.mark_publish_failed(event_id, str(exc))
@@ -419,6 +493,21 @@ class PublicationService:
                 routing.channel_id,
                 routing.user_ids,
             )
+            for channel_id, message_id in await self.repository.list_announcement_copies(event_id):
+                try:
+                    await self.gateway.update_announcement(
+                        event,
+                        int(scheduled_id) if scheduled_id else None,
+                        message_id,
+                        (),
+                        channel_id,
+                    )
+                except Exception:
+                    # The main card is already right. A copy someone deleted
+                    # by hand must not make every later edit look failed.
+                    logger.exception(
+                        "Could not update the copy of %r in channel %s", event.title, channel_id
+                    )
 
     async def retract(
         self, event_id: str, reviewer_id: int, reason: str | None = None
@@ -441,6 +530,8 @@ class PublicationService:
                     "events can be retracted"
                 )
             removed = {"announcement_deleted": False, "scheduled_event_deleted": False}
+            for channel_id, message_id in await self.repository.list_announcement_copies(event_id):
+                await self.gateway.remove_published_event(None, message_id, channel_id)
             publication = await self.repository.get_publication(event_id)
             if publication is not None:
                 scheduled_id = publication.get("scheduled_event_id")

@@ -497,3 +497,15 @@ def test_regional_coverage_and_distance_scoring() -> None:
     assert distant_score.affinity_score == 60
     assert distant_score.score > local_score.score
     assert geohash_encode(GeoPoint(42.6, -5.6), precision=5) == "ezs42"
+
+
+def test_hubs_parse_and_reject_unknown_metros() -> None:
+    assert Settings(_env_file=None).hub_list == ()
+    hubs = Settings(_env_file=None, hubs='{"akron-canton": 42, "cleveland": null}').hub_list
+    assert [(hub.metro.key, hub.channel_id) for hub in hubs] == [
+        ("akron-canton", 42),
+        ("cleveland", None),
+    ]
+    for bad in ('{"atlantis": 42}', "[]", "not json"):
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, hubs=bad)

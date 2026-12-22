@@ -146,6 +146,7 @@ class MusicEventDiscordBot(commands.Bot):
             home=self.settings.home_point,
             local_radius_miles=self.settings.local_radius_miles,
             local_states=self.settings.local_state_codes,
+            hubs=self.settings.hub_list,
             personal_delivery=self.settings.personal_delivery,
             bucket_roles=self.settings.bucket_role_map,
             timezone=self.settings.timezone,
@@ -225,7 +226,9 @@ class MusicEventDiscordBot(commands.Bot):
             # within a sync cycle, not at the next morning's discovery run.
             try:
                 superseded = await self.repository.dedupe_tour_events(
-                    self.settings.home_point, self.settings.max_travel_radius_miles
+                    self.settings.home_point,
+                    self.settings.max_travel_radius_miles,
+                    self.settings.hub_list,
                 )
                 if superseded:
                     logger.info("Superseded %d farther tour stops before syncing", superseded)
@@ -861,14 +864,23 @@ class MusicEventDiscordBot(commands.Bot):
             "front of the reviewer even when they are not the reviewer's own taste, so a "
             "scene the server likes does not get filtered out before anyone sees it.",
         ]
+        away_channels = [
+            f"- <#{hub.channel_id}> — shows around {hub.metro.label}, posted with no ping"
+            for hub in self.settings.hub_list
+            if hub.channel_id is not None
+        ]
         if self.settings.regional_announcement_channel_id is not None:
+            away_channels.append(
+                f"- <#{self.settings.regional_announcement_channel_id}> — everything "
+                "further out, posted with no ping. Mute it if you only want shows nearby."
+            )
+        if away_channels:
             lines += [
                 "",
                 "**Channels**",
                 f"- <#{self.settings.announcement_channel_id}> — shows within "
                 f"{self.settings.local_radius_miles} miles",
-                f"- <#{self.settings.regional_announcement_channel_id}> — everything "
-                "further out, posted with no ping. Mute it if you only want shows nearby.",
+                *away_channels,
             ]
         if reviewer:
             lines += [

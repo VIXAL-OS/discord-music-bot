@@ -152,7 +152,14 @@ class CalendarSource:
         genres: tuple[str, ...] = ()
         if categories:
             decoded = categories.cats if hasattr(categories, "cats") else [str(categories)]
-            genres = tuple(str(value) for value in decoded)
+            # A category that is itself a list ("Hard Rock, Punk, and Heavy
+            # Metal") arrives unescaped from The Events Calendar, so it splits
+            # at its own commas and the last piece keeps its "and".
+            genres = tuple(
+                genre
+                for value in decoded
+                if (genre := re.sub(r"^and\s+", "", str(value).strip(), flags=re.IGNORECASE))
+            )
         description = _clean_ical_text(component.get("DESCRIPTION"))
         if not genres and description:
             genres = _genres_from_description(description)

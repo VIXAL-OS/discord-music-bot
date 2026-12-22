@@ -46,5 +46,93 @@
     "longitude": -74.4319235,
     "note": "Source puts the Atlantic City hotel in northern NJ. Verified hotel pin 2026-10-19.",
     "source": "https://www.openstreetmap.org/way/539884858"
+  },
+  {
+    "name": "The Roxy at Mahall's",
+    "location": "13200 Madison Ave, Lakewood, OH 44107",
+    "latitude": 41.4773603,
+    "longitude": -81.7811843,
+    "note": "Curator listings carry no coordinates and Ticketmaster has none to lend. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/389230051"
+  },
+  {
+    "name": "Mahall's",
+    "location": "13200 Madison Ave, Lakewood, OH 44107",
+    "latitude": 41.4773603,
+    "longitude": -81.7811843,
+    "note": "Curator listings carry no coordinates and Ticketmaster has none to lend. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/389230051"
+  },
+  {
+    "name": "Agora Theatre",
+    "location": "5000 Euclid Ave, Cleveland, OH 44103",
+    "latitude": 41.5038095,
+    "longitude": -81.6538212,
+    "note": "Ticketmaster is 2.7 miles off and files the room under 44113, so 44103 listings cannot borrow from it. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/node/2515257706"
+  },
+  {
+    "name": "Agora Theatre",
+    "location": "5000 Euclid Ave, Cleveland, OH 44113",
+    "latitude": 41.5038095,
+    "longitude": -81.6538212,
+    "note": "Ticketmaster is 2.7 miles off and files the room under 44113, so 44103 listings cannot borrow from it. This entry matches the wrong zip. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/node/2515257706"
+  },
+  {
+    "name": "Beachland Ballroom & Tavern",
+    "location": "15711 Waterloo Rd, Cleveland, OH 44110",
+    "latitude": 41.5712802,
+    "longitude": -81.5704543,
+    "note": "Bandsintown name for the building; the shorter names already have coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/node/2173366730"
+  },
+  {
+    "name": "The Auricle",
+    "location": "201 Cleveland Ave NW, Canton, OH 44702",
+    "latitude": 40.7997635,
+    "longitude": -81.3765353,
+    "note": "The venue's own listing carries no coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/198521655"
+  },
+  {
+    "name": "Jacobs Pavilion",
+    "location": "2014 Sycamore St, Cleveland, OH 44113",
+    "latitude": 41.4963115,
+    "longitude": -81.7030703,
+    "note": "Submitted by hand, with no coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/966617750"
+  },
+  {
+    "name": "Cain Park",
+    "location": "14591 Superior Rd, Cleveland Heights, OH 44118",
+    "latitude": 41.5068079,
+    "longitude": -81.5593926,
+    "note": "Curator listings carry no coordinates and Ticketmaster has none to lend. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/341237117"
+  },
+  {
+    "name": "Westside Bowl",
+    "location": "2617 Mahoning Ave, Youngstown, OH 44509",
+    "latitude": 41.1026419,
+    "longitude": -80.6984037,
+    "note": "The venue's own feed carries no coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/772814083"
+  },
+  {
+    "name": "The Rialto Theatre",
+    "location": "1000 Kenmore Blvd, Akron, OH 44314",
+    "latitude": 41.0428033,
+    "longitude": -81.5596987,
+    "note": "The venue's own feed carries no coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/781486345"
+  },
+  {
+    "name": "No Class",
+    "location": "11213 Detroit Ave, Cleveland, OH 44102",
+    "latitude": 41.4826224,
+    "longitude": -81.765566,
+    "note": "The venue's own feed carries no coordinates. Verified 2026-12-22.",
+    "source": "https://www.openstreetmap.org/way/583984467"
   }
 ]

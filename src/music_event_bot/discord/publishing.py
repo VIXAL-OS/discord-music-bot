@@ -196,6 +196,20 @@ class DiscordPublicationGateway:
                 location=f"{event.venue} — {event.location}"[:100],
                 reason=f"Updated music event {event.id}",
             )
+        await self.update_announcement(
+            event, scheduled_event_id, announcement_message_id, role_ids, channel_id, user_ids
+        )
+
+    async def update_announcement(
+        self,
+        event: EventRecord,
+        scheduled_event_id: int | None,
+        announcement_message_id: int,
+        role_ids: tuple[int, ...],
+        channel_id: int | None = None,
+        user_ids: tuple[int, ...] = (),
+    ) -> None:
+        """Edit one card, leaving the native scheduled event alone."""
         from music_event_bot.discord.rsvp import RsvpView, announcement_embed
 
         channel = await self._announcement_channel(channel_id)
@@ -212,6 +226,42 @@ class DiscordPublicationGateway:
             # the feature existed.
             view=RsvpView(self.bot, event.id),
         )
+
+    async def refresh_other_cards(
+        self, event: EventRecord, groups: dict[str, list[str]], clicked_message_id: int | None
+    ) -> None:
+        """Carry an RSVP over to the same show's cards in other channels.
+
+        Only the embed changes. Failures are logged and dropped: the answer is
+        already stored, and the next click redraws the card from it.
+        """
+        copies = await self.bot.repository.list_announcement_copies(event.id)
+        if not copies:
+            return
+        cards = list(copies)
+        publication = await self.bot.repository.get_publication(event.id)
+        if publication and publication.get("announcement_message_id"):
+            channel_id = (
+                publication.get("announcement_channel_id") or self.settings.announcement_channel_id
+            )
+            cards.append((int(channel_id), int(publication["announcement_message_id"])))
+        from music_event_bot.discord.rsvp import announcement_embed
+
+        for channel_id, message_id in cards:
+            if message_id == clicked_message_id:
+                continue
+            try:
+                channel = await self._announcement_channel(channel_id)
+                await channel.get_partial_message(message_id).edit(
+                    embed=announcement_embed(event, groups)
+                )
+            except (discord.HTTPException, TypeError) as exc:
+                logger.warning(
+                    "Could not refresh the card for %r in channel %s: %s",
+                    event.title,
+                    channel_id,
+                    exc,
+                )
 
     async def remove_published_event(
         self,

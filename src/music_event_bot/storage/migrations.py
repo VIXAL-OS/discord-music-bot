@@ -221,6 +221,21 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             ON user_notifications(user_id, state, matched_at);
         """,
     ),
+    (
+        11,
+        """
+        -- A show in reach of two metros is announced in both their channels.
+        -- publications keeps the card that pings and that reminders link to;
+        -- this holds the silent ones beside it.
+        CREATE TABLE announcement_copies (
+            event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            channel_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(event_id, channel_id)
+        );
+        """,
+    ),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]

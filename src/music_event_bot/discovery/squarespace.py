@@ -10,13 +10,20 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from music_event_bot.discovery.base import DiscoveryWindow
-from music_event_bot.discovery.feeds import _FEED_HEADERS
+from music_event_bot.discovery.feeds import (
+    _FEED_HEADERS,
+    _apply_venue_default,
+    _clean_feed_html,
+)
 from music_event_bot.discovery.images import is_publishable_image
+from music_event_bot.discovery.listing_titles import clean_listing_title
 from music_event_bot.domain.models import DiscoveredEvent
 
 logger = logging.getLogger(__name__)
 
 _TAG_RE = re.compile(r"<[^>]+>")
+# The page builder writes each block's layout as a stylesheet inside the body.
+_NON_TEXT_RE = re.compile(r"<(style|script)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
 
 
 def _json_url(configured_url: str) -> str:
@@ -33,6 +40,21 @@ def _strip_html(value: str | None) -> str | None:
     text = html.unescape(_TAG_RE.sub(" ", value))
     text = " ".join(text.split())
     return text or None
+
+
+def _description(item: dict[str, Any]) -> str | None:
+    """The excerpt when there is one, then the text of the event's own page.
+
+    Hardly any venue writes excerpts. The bill, the door time and the only
+    mention of a genre are in the page body, and without them a show arrives
+    as a bare band name that nothing can be matched against.
+    """
+    excerpt = _strip_html(item.get("excerpt"))
+    raw_body = item.get("body")
+    body = _clean_feed_html(_NON_TEXT_RE.sub(" ", raw_body)) if isinstance(raw_body, str) else ""
+    if not body or (excerpt and excerpt in " ".join(body.split())):
+        return body or excerpt
+    return f"{excerpt}\n\n{body}" if excerpt else body
 
 
 def _epoch_ms(value: Any) -> datetime | None:
@@ -56,16 +78,25 @@ class SquarespaceSource:
     being curated only adds a reason label. That matters because Squarespace
     collections frequently populate no categories or tags, so their events
     arrive with no genres and score zero affinity. A promoter feed added on
-    2026-08-08 parsed 26 events and passed exactly one for that reason. If a
-    feed's rooms should reach review regardless of taste, that is a
+    2026-08-08 parsed 26 events and passed exactly one for that reason. Reading
+    genres out of the event page's text closes most of that gap. If a feed's
+    rooms should reach review regardless of taste, that is a
     trusted-venue or scoring decision, not something this source can fix.
     """
 
     name = "squarespace"
 
-    def __init__(self, urls: tuple[str, ...], client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        urls: tuple[str, ...],
+        client: httpx.AsyncClient | None = None,
+        venue_defaults: dict[str, str] | None = None,
+        title_cleanup: tuple[str, ...] = (),
+    ) -> None:
         self.urls = urls
         self._client = client
+        self.venue_defaults = venue_defaults or {}
+        self.title_cleanup = title_cleanup
 
     async def discover(self, window: DiscoveryWindow) -> list[DiscoveredEvent]:
         owned_client = self._client is None
@@ -135,6 +166,8 @@ class SquarespaceSource:
         title = html.unescape(str(item.get("title", ""))).strip()
         if not item_id or not title:
             return None
+        if any(fragment in configured_url.casefold() for fragment in self.title_cleanup):
+            title = clean_listing_title(title)
         starts_at = _epoch_ms(item.get("startDate"))
         if starts_at is not None and not window.starts_at <= starts_at <= window.ends_at:
             return None
@@ -153,7 +186,16 @@ class SquarespaceSource:
                 value = html.unescape(str(location_data.get(key, ""))).strip()
                 if value:
                     address_parts.append(value)
-        location = ", ".join(address_parts) if address_parts else venue
+        location = ", ".join(address_parts) or None
+        if location is None:
+            # A bar that lists only its own shows often fills in no address.
+            # Left that way the venue has no town, and a room with no town is
+            # routed as local, role pings and all.
+            default_venue, location = _apply_venue_default(
+                None, None, configured_url, self.venue_defaults
+            )
+            venue = default_venue or venue
+            location = location or venue
 
         full_url = str(item.get("fullUrl", "")).strip()
         url = (
@@ -190,7 +232,7 @@ class SquarespaceSource:
             timezone=str(window.default_timezone),
             source_url=url,
             genres=genres,
-            description=_strip_html(item.get("excerpt")),
+            description=_description(item),
             image_url=asset_url if is_publishable_image(asset_url) else None,
             raw={"squarespace_url": configured_url, "item_id": item_id},
             incomplete_reasons=tuple(incomplete),
