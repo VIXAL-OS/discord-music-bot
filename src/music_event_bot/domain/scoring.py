@@ -56,6 +56,46 @@ def _title_headlined_by(title: str, normalized_name: str) -> bool:
     return _headliner_pattern(normalized_name).search(folded) is not None
 
 
+# Where one act's billing stops and the next thing starts in a title that came
+# without a lineup: list punctuation, a spaced dash, or a connective word.
+# Hyphens inside a name ("Jay-Z", "Blink-182") are not breaks.
+_BILL_SEPARATOR = re.compile(
+    r"\bw/|[,:;|@()\[\]/+&*•·]|\s[-–—]+(?=\s|$)|[–—]"
+    r"|\b(?:with|feat|featuring|ft|x|vs|and|presents|pres|at"
+    r"|live(?:\s+(?:in|at|from))?)\b\.?",
+    re.IGNORECASE,
+)
+# Names that contain a separator themselves ("Florence + the Machine", "At the
+# Gates", "Crosby, Stills, Nash & Young") are found by rejoining neighbours.
+_MAX_JOINED_SEGMENTS = 4
+
+
+@lru_cache(maxsize=4096)
+def _billed_names(title: str) -> frozenset[str]:
+    """Every name a lineup-less title bills as an act of its own.
+
+    The title fallback used to accept a followed artist's name anywhere in the
+    title as whole words. That read "ACR HEALTH BENEFIT" as HEALTH, "Ghost
+    Note" as Ghost and "LOW TICKETS" as Low, and each scored a full artist
+    match. A name now has to fill a whole stretch between separators:
+    "Power Trip w/ Nails, 200 Stab Wounds" bills three acts, "Low Cut Connie"
+    bills one, and it is not Low.
+    """
+    folded = unicodedata.normalize("NFKC", title or "")
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for separator in _BILL_SEPARATOR.finditer(folded):
+        spans.append((start, separator.start()))
+        start = separator.end()
+    spans.append((start, len(folded)))
+    names: set[str] = set()
+    for first, (span_start, _) in enumerate(spans):
+        for _, span_end in spans[first : first + _MAX_JOINED_SEGMENTS]:
+            if name := normalize_text(folded[span_start:span_end]):
+                names.add(name)
+    return frozenset(names)
+
+
 def score_event(
     event: DiscoveredEvent | EventRecord,
     profile: TasteProfile,
@@ -87,9 +127,11 @@ def score_event(
             location_bonus = round(20 * remaining**2)
 
     # Prefer exact matching against the structured lineup (every act on the
-    # bill). Fall back to word-boundary title matching only when the source
-    # provided no lineup — title text also names other bands and marketing
-    # copy ("All Time Low", "LOW TICKETS"), so it stays a last resort.
+    # bill). Fall back to the title only when the source provided no lineup,
+    # and then only to a name the title bills as an act — title text also
+    # names other bands and marketing copy ("All Time Low", "LOW TICKETS").
+    # A tribute title keeps the looser whole-word test: "The Depeche Mode
+    # Experience" never bills Depeche Mode, and that is the point of it.
     event_artists = {normalize_text(name) for name in event.artists}
     event_artists.discard("")
     title_padded = f" {title} "
@@ -100,10 +142,10 @@ def score_event(
         if not preferred_normalized:
             continue
         exact = preferred_normalized == artist or preferred_normalized in event_artists
-        via_title = not event_artists and f" {preferred_normalized} " in title_padded
-        if not exact and not via_title:
+        in_title = not event_artists and f" {preferred_normalized} " in title_padded
+        if not exact and not in_title:
             continue
-        if via_title and title_is_tribute:
+        if in_title and title_is_tribute:
             # "STRANGELOVE - The Depeche Mode Experience" is not Depeche
             # Mode. A local tribute night can still reach review; a distant
             # one cannot pass the gate on this evidence alone.
@@ -112,9 +154,12 @@ def score_event(
             reasons.append(
                 f"possible tribute: {preferred}" + (" (local)" if local else "")
             )
-        else:
+        elif exact or preferred_normalized in _billed_names(event.title):
             affinity_score += 60
             reasons.append(f"artist match: {preferred}")
+        else:
+            # The words are in the title, but inside something else.
+            continue
         matched_artist = True
         break
 

@@ -516,3 +516,41 @@ def test_artist_only_distance_defaults_off_and_rejects_negatives() -> None:
     assert Settings(_env_file=None, artist_only_beyond_miles=150).artist_only_beyond_miles == 150
     with pytest.raises(ValueError):
         Settings(_env_file=None, artist_only_beyond_miles=-1)
+
+
+def test_title_fallback_needs_the_name_billed_as_an_act() -> None:
+    """Without a lineup, a followed name must be an act on the bill, not words in it."""
+    profile = TasteProfile(
+        artists=("HEALTH", "Low", "Ghost", "At the Gates", "Florence + the Machine")
+    )
+
+    def reasons(title: str) -> tuple[str, ...]:
+        event = DiscoveredEvent(source_name="test", source_event_id=title, title=title)
+        return score_event(event, profile).reasons
+
+    billed = {
+        "HEALTH - Rat Wars Tour": "HEALTH",
+        "Low": "Low",
+        "Power Trip w/ Nails, Low, Crossspitter": "Low",
+        "Somebody Presents: Ghost": "Ghost",
+        "Low Live in Brooklyn": "Low",
+        "Ghost @ Sample Hall": "Ghost",
+        "Messa (with Ghost)": "Ghost",
+        # A separator inside the name itself does not split it.
+        "Messa + At the Gates": "At the Gates",
+        "Florence + the Machine at Sample Hall": "Florence + the Machine",
+    }
+    for title, name in billed.items():
+        assert reasons(title) == (f"artist match: {name}",), title
+
+    for title in (
+        "2nd Annual ACR Health Benefit w/ Project Outloud: KJ and Lolo Live",
+        "Ghost Note",
+        "Low Cut Connie",
+        "Sorry Ghost & Kevin Walkman at Sample Hall",
+        "Smilo & the Ghost, Casey Campbell",
+        "Emo Night at Sample Hall - Dec 11 2026 - LOW TICKETS",
+        "Mountain Grass Unit (Low Ticket Warning)",
+        "Low-Fi Night",
+    ):
+        assert reasons(title) == (), title
