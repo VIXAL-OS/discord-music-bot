@@ -779,3 +779,145 @@ async def test_asking_for_a_superseded_stop_reopens_it(repository, complete_even
 
     assert (reopened.event.id, reopened.created) == (stored.event.id, False)
     assert reopened.event.status is EventStatus.PENDING_REVIEW
+
+
+_GENRE_ONLY = ScoreResult(
+    score=34,
+    reasons=("genre match: metal",),
+    affinity_score=15,
+    location_bonus=19,
+    distance_miles=7.0,
+)
+
+
+@pytest.mark.asyncio
+async def test_last_years_published_stop_does_not_shield_a_new_leg(
+    repository, complete_event
+) -> None:
+    """A new leg is judged by its own nearest stop, not by an old anchor."""
+
+    def stop(source_event_id: str, venue: str, lat: float, lon: float, days: int):
+        return replace(
+            _tour_stop(
+                complete_event,
+                source_event_id,
+                f"Man Man at {venue}",
+                venue,
+                venue_latitude=lat,
+                venue_longitude=lon,
+            ),
+            starts_at=complete_event.starts_at + timedelta(days=days),
+            ends_at=complete_event.ends_at + timedelta(days=days),
+        )
+
+    last_year = await repository.upsert_discovered(
+        stop("old-cbus", "Nationwide Arena", 39.97, -83.01, 0), _GENRE_ONLY
+    )
+    await repository.approve(last_year.event.id, 4)
+    for candidate in (
+        stop("new-pgh", "PPG Paints Arena", 40.44, -79.99, 170),
+        stop("new-balt", "CFG Bank Arena", 39.29, -76.62, 172),
+        stop("new-ral", "Lenovo Center", 35.80, -78.72, 175),
+        # A third leg, long after: its only stop has nothing to lose to.
+        stop("later-det", "Little Caesars Arena", 42.34, -83.06, 400),
+    ):
+        await repository.upsert_discovered(candidate, _GENRE_ONLY)
+
+    assert await repository.dedupe_tour_events(_HOME, 350) == 2
+    assert await _pending_venues(repository) == {"PPG Paints Arena", "Little Caesars Arena"}
+    assert await repository.dedupe_tour_events(_HOME, 350) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_row_matched_on_its_support_act_stays_with_the_headliners_tour(
+    repository, complete_event
+) -> None:
+    # A merged calendar row: no artist field, and the followed act on the bill
+    # is the support.
+    home_stop = replace(
+        _tour_stop(
+            complete_event,
+            "anomaly-pgh",
+            "Meshuggah: The Forty-Year Anomaly w/ Testament & Blood Incantation",
+            "Citizens Live",
+            venue_latitude=40.45,
+            venue_longitude=-79.99,
+        ),
+        artist=None,
+        artists=(),
+    )
+    support_match = ScoreResult(
+        score=79,
+        reasons=("artist match: Blood Incantation",),
+        affinity_score=60,
+        location_bonus=19,
+        distance_miles=6.0,
+    )
+    approved = await repository.upsert_discovered(home_stop, support_match)
+    await repository.approve(approved.event.id, 4)
+    detroit = _tour_stop(
+        complete_event,
+        "anomaly-det",
+        "Meshuggah w/ Testament",
+        "Masonic Temple",
+        artist="Meshuggah",
+        venue_latitude=42.34,
+        venue_longitude=-83.06,
+    )
+    await repository.upsert_discovered(detroit, _GENRE_ONLY)
+
+    assert await repository.dedupe_tour_events(_HOME, 350) == 1
+    assert await _pending_venues(repository) == set()
+
+
+@pytest.mark.asyncio
+async def test_other_days_of_an_approved_festival_are_the_same_event(
+    repository, complete_event
+) -> None:
+    def day(
+        source_event_id: str, title: str, days: float, venue: str = "Historic Crew Stadium"
+    ):
+        return replace(
+            _tour_stop(
+                complete_event,
+                source_event_id,
+                title,
+                venue,
+                artist=title,
+                venue_latitude=39.97,
+                venue_longitude=-83.02,
+            ),
+            starts_at=complete_event.starts_at + timedelta(days=days),
+            ends_at=complete_event.ends_at + timedelta(days=days),
+        )
+
+    festival = "Sonic Temple Art + Music Festival"
+    first = await repository.upsert_discovered(day("st-1", festival, 0), _GENRE_ONLY)
+    for candidate in (
+        day("st-2", festival, 1),
+        day("st-4", festival, 3),
+        # The same series a week on is its own night.
+        day("st-next-week", festival, 7),
+        # A second session three hours after the first is its own ticket.
+        day("st-late-set", festival, 0.125),
+        # A different bill in the same place the next day.
+        day("other-bill", "Some Other Band", 1),
+        # The same name somewhere else.
+        day("st-elsewhere", festival, 1, venue="Another Field"),
+    ):
+        await repository.upsert_discovered(candidate, _GENRE_ONLY)
+
+    # Nothing is retired until one day has been said yes to.
+    assert await repository.dedupe_tour_events(_HOME, 350) == 0
+    await repository.approve(first.event.id, 4)
+    assert await repository.dedupe_tour_events(_HOME, 350) == 2
+    remaining = sorted(
+        (event.title, event.venue, (event.starts_at - first.event.starts_at).days)
+        for event in await repository.list_events(EventStatus.PENDING_REVIEW)
+    )
+    assert remaining == [
+        ("Some Other Band", "Historic Crew Stadium", 1),
+        (festival, "Another Field", 1),
+        (festival, "Historic Crew Stadium", 0),  # the late session
+        (festival, "Historic Crew Stadium", 7),  # the week after
+    ]

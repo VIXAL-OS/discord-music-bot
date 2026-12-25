@@ -124,14 +124,17 @@ async def test_nearby_venue_events_flagged_as_duplicates(repository, complete_ev
     first = await repository.upsert_discovered(
         complete_event, ScoreResult(score=20, reasons=())
     )
+    # A listing the arrival matcher leaves alone (another name on the door an
+    # hour later) is still pointed out on the review card.
     hour_later = replace(
         complete_event,
         source_event_id="dupe-listing",
-        title="The Example Ensemble (Late Show)",
+        title="Somebody Else Entirely",
         starts_at=complete_event.starts_at.replace(hour=21),
         ends_at=complete_event.ends_at.replace(hour=23, minute=30),
     )
     second = await repository.upsert_discovered(hour_later, ScoreResult(score=20, reasons=()))
+    assert second.created
 
     nearby = await repository.find_nearby_venue_events(first.event)
     assert [event.id for event in nearby] == [second.event.id]

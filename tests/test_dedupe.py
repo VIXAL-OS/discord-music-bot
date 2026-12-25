@@ -277,24 +277,44 @@ class TestTitleMatching:
             ("Nuovo Testamento, Shadow Age, Cemetery Sex", "Mau Maus, Stepmother, K.O.S."),
             ("Dopethrone", "Eyehategod"),
             ("The Beths", "The Body"),
+            # Containment is by whole words.
+            ("Low", "The Slow Death"),
+            # Numbers that disagree name different shows.
+            ("Emo Night Vol. 3", "Emo Night Vol. 4"),
+            ("Show cap-1", "Show cap-2"),
         ],
     )
     def test_keeps_different_bills_apart(self, left: str, right: str) -> None:
         assert not titles_describe_one_show(left, right)
 
 
+async def _store_unmatched(repository: EventRepository, event: DiscoveredEvent) -> None:
+    """Store a listing as its own row, the way every listing was stored before
+    arrivals were matched to the show they describe. The dedupe command exists
+    for the pairs that era left behind."""
+
+    async def nothing_matches(connection: object, arriving: DiscoveredEvent) -> None:
+        return None
+
+    repository._find_same_show = nothing_matches  # type: ignore[method-assign]
+    try:
+        await repository.upsert_discovered(event, SCORE)
+    finally:
+        del repository._find_same_show
+
+
 @pytest_asyncio.fixture
 async def seeded(database: Database) -> EventRepository:
     repository = EventRepository(database)
     await repository.upsert_discovered(_event(), SCORE)
-    await repository.upsert_discovered(
+    await _store_unmatched(
+        repository,
         _event(
             source_name="source-b",
             source_event_id="b-1",
             title="Winter Storm Over North America 2026: Ensiferum & Firewind",
             starts_at=datetime(2026, 9, 13, 19, 0, tzinfo=EASTERN),
         ),
-        SCORE,
     )
     return repository
 
@@ -416,3 +436,113 @@ class TestDedupeService:
         )
         assert (await DedupeService(repository).scan(window_minutes=90)).groups == []
         assert (await DedupeService(repository).scan(window_minutes=180)).groups
+
+
+class TestSameShowOnArrival:
+    """A second description of a stored show joins it instead of becoming a row."""
+
+    @staticmethod
+    def _billed(**overrides: object) -> DiscoveredEvent:
+        fields: dict[str, object] = {
+            "source_name": "source-b",
+            "source_event_id": "b-1",
+            "title": "Winter Storm Over North America 2026: Ensiferum & Firewind",
+            "starts_at": datetime(2026, 9, 13, 19, 0, tzinfo=EASTERN),
+        }
+        return _event(**{**fields, **overrides})
+
+    @staticmethod
+    async def _sources(repository: EventRepository, event_id: str) -> list[str]:
+        async with repository.database.connect() as connection:
+            cursor = await connection.execute(
+                "SELECT source_name FROM event_sources WHERE event_id = ?", (event_id,)
+            )
+            return sorted(row["source_name"] for row in await cursor.fetchall())
+
+    @pytest.mark.asyncio
+    async def test_doors_against_showtime_under_another_title_is_one_show(
+        self, database: Database
+    ) -> None:
+        repository = EventRepository(database)
+        first = await repository.upsert_discovered(_event(), SCORE)
+        second = await repository.upsert_discovered(self._billed(), SCORE)
+
+        assert (first.created, second.created) == (True, False)
+        assert second.source_created
+        assert second.event.id == first.event.id
+        assert len(await repository.list_events()) == 1
+        assert await self._sources(repository, first.event.id) == ["source-a", "source-b"]
+        # The next run sees the source it already stored, not a new show.
+        again = await repository.upsert_discovered(self._billed(), SCORE)
+        assert (again.created, again.source_created) == (False, False)
+        assert len(await repository.list_events()) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_curated_alias_makes_it_the_same_venue(self, database: Database) -> None:
+        repository = EventRepository(
+            database, venue_aliases=VenueAliases(entries={"thunderbird": "thunderbird music hall"})
+        )
+        await repository.upsert_discovered(_event(), SCORE)
+        await repository.upsert_discovered(self._billed(venue="Thunderbird"), SCORE)
+        assert len(await repository.list_events()) == 1
+
+    @pytest.mark.asyncio
+    async def test_other_bills_rooms_and_sets_keep_their_own_rows(
+        self, database: Database
+    ) -> None:
+        repository = EventRepository(database)
+        await repository.upsert_discovered(_event(), SCORE)
+        others = [
+            # Another band in the same room at the same hour.
+            _event(source_event_id="a-2", title="Dopethrone", artist="Dopethrone"),
+            # The same bill in a different room.
+            self._billed(source_event_id="b-2", venue="Spirit Hall"),
+            # A late set of the same billing, two and a half hours on.
+            _event(
+                source_event_id="a-3",
+                starts_at=datetime(2026, 9, 13, 22, 30, tzinfo=EASTERN),
+            ),
+            # No start time to compare.
+            self._billed(source_event_id="b-3", starts_at=None),
+        ]
+        for other in others:
+            assert (await repository.upsert_discovered(other, SCORE)).created
+        assert len(await repository.list_events()) == 5
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_row_never_absorbs_a_listing(self, database: Database) -> None:
+        repository = EventRepository(database)
+        rejected = (await repository.upsert_discovered(_event(), SCORE)).event
+        await repository.reject(rejected.id, reviewer_id=1, reason="not for us")
+
+        # The show comes back under another title: it gets its own row, so a
+        # reviewer who has changed their mind since can still say yes.
+        feed = await repository.upsert_discovered(self._billed(), SCORE)
+        assert feed.created
+        assert feed.event.id != rejected.id
+
+        # So does somebody asking for it by hand...
+        asked = await repository.upsert_discovered(
+            self._billed(source_name="manual", source_event_id="asked", title="Ensiferum live"),
+            SCORE,
+        )
+        # ...which joins the live row the feed just made, not the rejected one.
+        assert (asked.created, asked.event.id) == (False, feed.event.id)
+
+    @pytest.mark.asyncio
+    async def test_a_listing_joins_the_announced_row_before_a_pending_one(
+        self, database: Database
+    ) -> None:
+        repository = EventRepository(database)
+        pending = (await repository.upsert_discovered(_event(), SCORE)).event
+        await _store_unmatched(repository, self._billed())
+        announced = next(
+            event for event in await repository.list_events() if event.id != pending.id
+        )
+        await repository.approve(announced.id, reviewer_id=1)
+
+        third = await repository.upsert_discovered(
+            self._billed(source_name="source-c", source_event_id="c-1", title="Ensiferum live"),
+            SCORE,
+        )
+        assert (third.created, third.event.id) == (False, announced.id)

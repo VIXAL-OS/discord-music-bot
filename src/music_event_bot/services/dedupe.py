@@ -23,19 +23,20 @@ from datetime import datetime
 from typing import Any
 
 from music_event_bot.domain.models import EventStatus
-from music_event_bot.domain.normalization import (
-    canonical_fingerprint,
-    normalize_text,
-    normalize_venue,
+from music_event_bot.domain.normalization import canonical_fingerprint, normalize_venue
+from music_event_bot.domain.same_show import (
+    SAME_SHOW_WINDOW_MINUTES,
+    titles_describe_one_show,
 )
 from music_event_bot.storage.repositories import EventRepository
 
+__all__ = ["DEFAULT_WINDOW_MINUTES", "DedupeService", "titles_describe_one_show"]
+
 logger = logging.getLogger(__name__)
 
-# Doors-vs-showtime is the disagreement worth absorbing; sources routinely
-# differ by an hour on the same bill. Two-and-a-half hours is an early and a
-# late set, which are different tickets, so the default stops short of it.
-DEFAULT_WINDOW_MINUTES = 90
+# The same window a listing is matched with when it arrives; see
+# domain/same_show.py for why it stops at ninety minutes.
+DEFAULT_WINDOW_MINUTES = SAME_SHOW_WINDOW_MINUTES
 
 # Ranked best-keeper first. A row that reached the outside world outranks one
 # that did not, whatever the review queue did afterwards.
@@ -50,14 +51,6 @@ _KEEPER_RANK = {
     EventStatus.EXPIRED.value: 7,
     EventStatus.SUPERSEDED.value: 8,
 }
-
-_TITLE_NOISE = frozenset(
-    """
-    the a an and with at w presents tour live plus of for in on feat ft
-    featuring special guest guests night show vol us usa north america american
-    free all ages
-    """.split()
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,34 +99,6 @@ class DedupeReport:
     venue_keys_refreshed: int = 0
     merged: int = 0
     skipped_published: int = 0
-
-
-def _title_tokens(title: str) -> set[str]:
-    return {
-        token
-        for token in normalize_text(title).split()
-        if len(token) >= 3 and token not in _TITLE_NOISE
-    }
-
-
-def titles_describe_one_show(left: str, right: str) -> bool:
-    """Whether two titles plausibly name the same bill.
-
-    Containment covers a headliner listed against the full bill ("Ensiferum"
-    inside "...: Ensiferum & Firewind"). Otherwise most of the shorter title's
-    distinctive words must appear in the longer one, which keeps two different
-    bands at one venue apart while tolerating a tour subtitle.
-    """
-    a, b = normalize_text(left), normalize_text(right)
-    if not a or not b:
-        return False
-    if a == b or a in b or b in a:
-        return True
-    left_tokens, right_tokens = _title_tokens(left), _title_tokens(right)
-    if not left_tokens or not right_tokens:
-        return False
-    overlap = left_tokens & right_tokens
-    return len(overlap) / min(len(left_tokens), len(right_tokens)) >= 0.6
 
 
 def _rank(member: DuplicateMember) -> tuple[int, datetime]:

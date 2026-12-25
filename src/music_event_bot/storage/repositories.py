@@ -30,6 +30,10 @@ from music_event_bot.domain.normalization import (
     normalize_venue,
     strip_tour_suffix,
 )
+from music_event_bot.domain.same_show import (
+    SAME_SHOW_WINDOW_MINUTES,
+    titles_describe_one_show,
+)
 from music_event_bot.domain.scoring import score_event
 from music_event_bot.domain.venues import VenueAliases, VenueCoordinates, same_locality
 from music_event_bot.storage.database import Database
@@ -38,6 +42,26 @@ logger = logging.getLogger(__name__)
 
 # Sources where a person asked for that specific show.
 HUMAN_SOURCES = frozenset({"manual", "request"})
+
+# Which row a newly arrived listing joins when several describe its show: the
+# one that reached the outside world first. Rejected and expired rows are not
+# here, and are never joined.
+_SAME_SHOW_RANK = {
+    EventStatus.PUBLISHED.value: 0,
+    EventStatus.PUBLISH_FAILED.value: 1,
+    EventStatus.APPROVED.value: 2,
+    EventStatus.PENDING_REVIEW.value: 3,
+    EventStatus.DISCOVERED.value: 4,
+    EventStatus.INCOMPLETE.value: 5,
+    EventStatus.SUPERSEDED.value: 6,
+}
+
+# A festival or a short run sells each day as its own listing under one title.
+# Once one day is approved, the others this close to it are the same event.
+# Closer than half a day is an early and a late set on one night, which are
+# separate tickets and stay separate.
+_SAME_EVENT_DAYS = 4
+_SAME_EVENT_MIN_HOURS = 12
 
 
 def _now() -> datetime:
@@ -257,6 +281,8 @@ class EventRepository:
                         "SELECT * FROM events WHERE fingerprint = ?", (fingerprint,)
                     )
                     canonical = await cursor.fetchone()
+                    if canonical is None:
+                        canonical = await self._find_same_show(connection, event)
                     if canonical:
                         event_id = canonical["id"]
                         # Someone asking for a stop the tour dedupe set aside
@@ -358,6 +384,70 @@ class EventRepository:
         if stored is None:
             raise RuntimeError(f"Event {event_id} disappeared after upsert")
         return UpsertResult(stored, created=created, source_created=source_created)
+
+    async def _find_same_show(
+        self, connection: aiosqlite.Connection, event: DiscoveredEvent
+    ) -> aiosqlite.Row | None:
+        """The stored row this listing is another description of, if any.
+
+        The fingerprint only matches an identical title, venue and start
+        minute. Two feeds rarely agree on all three: one bills the headliner
+        and the other the whole lineup, one quotes doors and the other
+        showtime. Each mismatch used to become a second row and a second
+        review card, and the reviewer rejected those by hand as duplicates,
+        or missed one and the show was announced twice.
+
+        A match needs the same venue key, starts within the same-show window,
+        and titles that describe one bill. Different bills in one building at
+        one hour keep their own rows, and so do an early and a late set.
+
+        A rejected or expired row never absorbs a listing. Measured on ten
+        weeks of arrivals, a second listing of a rejected show was approved
+        six times, months after the first was turned down; folding it into
+        the rejected row would have hidden each of those for good. So a show
+        that was said no to can still come back under another title, and a
+        person asking for one always gets it in front of the reviewers.
+        """
+        venue_key = self._venue_key(event.venue)
+        if event.starts_at is None or not venue_key:
+            return None
+        iso = _iso(event.starts_at)
+        cursor = await connection.execute(
+            """
+            SELECT * FROM events
+            WHERE venue_normalized = ? AND starts_at IS NOT NULL
+              AND datetime(starts_at) BETWEEN datetime(?, ?) AND datetime(?, ?)
+            """,
+            (
+                venue_key,
+                iso,
+                f"-{SAME_SHOW_WINDOW_MINUTES} minutes",
+                iso,
+                f"+{SAME_SHOW_WINDOW_MINUTES} minutes",
+            ),
+        )
+        best: aiosqlite.Row | None = None
+        best_rank: tuple[int, float] | None = None
+        for row in await cursor.fetchall():
+            if row["status"] not in _SAME_SHOW_RANK:
+                continue
+            if not titles_describe_one_show(event.title, row["title"]):
+                continue
+            gap = abs(
+                (datetime.fromisoformat(row["starts_at"]) - event.starts_at).total_seconds()
+            )
+            rank = (_SAME_SHOW_RANK[row["status"]], gap)
+            if best_rank is None or rank < best_rank:
+                best, best_rank = row, rank
+        if best is not None:
+            logger.info(
+                "Listing %r from %s is the same show as stored %r (%s); adding it as a source",
+                event.title,
+                event.source_name,
+                best["title"],
+                best["status"],
+            )
+        return best
 
     async def _update_discovered_fields(
         self,
@@ -556,6 +646,17 @@ class EventRepository:
         kept (multi-night runs), stops more than 120 days apart are separate
         engagements, and human-requested events are never touched.
 
+        A leg with no decided stop of its own is judged on its own, by its
+        nearest undecided stop. A show published from last year's leg used to
+        count as the group's anchor, and since nothing in the new leg is
+        within 120 days of it, every stop of the new leg stayed in the queue.
+
+        Last, the other days of something already approved are retired: the
+        same title at the same venue within a few days of an approved or
+        published row is another day of that festival or run, not a new
+        event. Both days stay only if both are approved before this runs
+        again, or the second is asked for by hand.
+
         Each hub also keeps its own nearest stop, so a Cleveland date is not
         lost to a Pittsburgh one when members live near both.
 
@@ -585,17 +686,23 @@ class EventRepository:
             )
             anchors = [_event_from_row(row) for row in await cursor.fetchall()]
 
-        def artist_key(event: EventRecord) -> str:
+        def billed_key(event: EventRecord) -> str:
             if event.artist:
                 return strip_tour_suffix(event.artist)
             for name in event.artists:
                 normalized = strip_tour_suffix(name)
                 if normalized:
                     return normalized
+            return ""
+
+        def matched_key(event: EventRecord) -> str:
             for reason in event.match_reasons:
                 if reason.startswith("artist match: "):
                     return normalize_text(reason[len("artist match: ") :])
             return ""
+
+        def artist_key(event: EventRecord) -> str:
+            return billed_key(event) or matched_key(event)
 
         # Calendar and venue-feed rows usually carry no artist field at all,
         # only a title, so they were never grouped: an ICS "WINDHAND w/ Sonja"
@@ -605,12 +712,18 @@ class EventRepository:
         # allowed to supersede each other.
         established = {key for event in (*candidates, *anchors) if (key := artist_key(event))}
 
+        # The title's headliner is asked before the "artist match" reason:
+        # that reason names whichever followed act is on the bill, and when
+        # it is the support, the row was filed under the support's name and
+        # never met the other stops of the headliner's tour.
         def group_key(event: EventRecord) -> str:
-            key = artist_key(event)
+            key = billed_key(event)
             if key:
                 return key
             from_title = headliner_from_title(event.title)
-            return from_title if from_title in established else ""
+            if from_title in established:
+                return from_title
+            return matched_key(event)
 
         def distance(record: EventRecord) -> float:
             if record.venue_latitude is None or record.venue_longitude is None:
@@ -631,36 +744,62 @@ class EventRepository:
                 anchors_by_key.setdefault(key, []).append(event)
 
         to_supersede: list[str] = []
-        for key, siblings in grouped.items():
-            kept = anchors_by_key.get(key, [])
-            rest = siblings
-            if not kept:
-                if len(siblings) < 2:
-                    continue
-                ordered = sorted(
-                    siblings,
-                    key=lambda r: (
-                        distance(r),
-                        r.starts_at.isoformat() if r.starts_at else "~",
-                    ),
-                )
-                kept = [ordered[0]]
-                rest = ordered[1:]
-            kept_venues = {normalize_text(k.venue) for k in kept if k.venue}
-            nearest_kept = min(distance(k) for k in kept)
+
+        def judge(
+            kept: list[EventRecord], rest: list[EventRecord], tour: list[EventRecord]
+        ) -> None:
             for record in rest:
-                if record.starts_at is None:
+                leg = [k for k in kept if _same_run(record, k)]
+                if not leg:
                     continue
-                if record.venue and normalize_text(record.venue) in kept_venues:
+                if record.venue and normalize_text(record.venue) in {
+                    normalize_text(k.venue) for k in leg if k.venue
+                }:
                     continue
-                if (
-                    any(_same_run(record, k) for k in kept)
-                    and distance(record) > nearest_kept
-                    and not _nearest_for_a_hub(
-                        record, [*anchors_by_key.get(key, []), *siblings], hubs
-                    )
+                if distance(record) > min(distance(k) for k in leg) and not _nearest_for_a_hub(
+                    record, tour, hubs
                 ):
                     to_supersede.append(record.id)
+
+        for key, siblings in grouped.items():
+            decided = anchors_by_key.get(key, [])
+            tour = [*decided, *siblings]
+            dated = [record for record in siblings if record.starts_at is not None]
+            judge(decided, dated, tour)
+            # Legs no decided stop belongs to: the nearest undecided stop of
+            # each stands in as its anchor.
+            open_stops = sorted(
+                (
+                    record
+                    for record in dated
+                    if not any(_same_run(record, anchor) for anchor in decided)
+                ),
+                key=lambda r: (distance(r), r.starts_at.isoformat() if r.starts_at else "~"),
+            )
+            while len(open_stops) > 1:
+                nearest, *others = open_stops
+                judge([nearest], [r for r in others if _same_run(r, nearest)], tour)
+                open_stops = [r for r in others if not _same_run(r, nearest)]
+
+        # Other days of something already approved.
+        approved_days: dict[tuple[str, str], list[datetime]] = {}
+        for anchor in anchors:
+            venue_key = self._venue_key(anchor.venue)
+            if venue_key and anchor.starts_at is not None:
+                approved_days.setdefault(
+                    (venue_key, normalize_text(anchor.title)), []
+                ).append(anchor.starts_at)
+        already = set(to_supersede)
+        nearest_day = timedelta(hours=_SAME_EVENT_MIN_HOURS)
+        window = timedelta(days=_SAME_EVENT_DAYS)
+        for record in candidates:
+            if record.id in already or record.starts_at is None:
+                continue
+            days = approved_days.get(
+                (self._venue_key(record.venue), normalize_text(record.title)), []
+            )
+            if any(nearest_day <= abs(record.starts_at - day) <= window for day in days):
+                to_supersede.append(record.id)
         if to_supersede:
             async with self.database.connect() as connection:
                 placeholders = ",".join("?" for _ in to_supersede)
