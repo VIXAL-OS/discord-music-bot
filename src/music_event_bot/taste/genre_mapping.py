@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any
 
+from music_event_bot.claude_json import request_json
 from music_event_bot.config import Settings
 from music_event_bot.domain.normalization import normalize_text
 
@@ -159,36 +160,25 @@ class GenreTagMapper:
         for start in range(0, len(tags), _CHUNK_SIZE):
             chunk = tags[start : start + _CHUNK_SIZE]
             try:
-                response = await client.messages.create(
+                text = await request_json(
+                    client,
                     model=self.settings.genre_map_model,
+                    purpose=f"Genre tag mapping of {len(chunk)} tags",
                     max_tokens=16000,
                     system=(
                         "You classify music genre tags for a Discord community's "
                         "event announcement bot. The tags are Last.fm community "
                         "tags for artists the community listens to."
                     ),
-                    messages=[{"role": "user", "content": _prompt(chunk, buckets)}],
-                    output_config={"format": {"type": "json_schema", "schema": schema}},
+                    prompt=_prompt(chunk, buckets),
+                    schema=schema,
                 )
             except anthropic.APIError as exc:
                 logger.warning(
                     "Genre tag mapping request failed for %d tags: %s", len(chunk), exc
                 )
                 continue
-            if response.stop_reason == "refusal":
-                logger.warning("Genre tag mapping request was refused; skipping chunk")
-                continue
-            if response.stop_reason == "max_tokens":
-                logger.warning(
-                    "Genre tag mapping response was truncated; skipping chunk of %d tags",
-                    len(chunk),
-                )
-                continue
-            text = next(
-                (block.text for block in response.content if block.type == "text"), None
-            )
             if text is None:
-                logger.warning("Genre tag mapping response had no text block")
                 continue
             results.update(self._parse_chunk(text, chunk))
         return results

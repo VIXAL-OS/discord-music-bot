@@ -5,6 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from music_event_bot.claude_json import request_json
 from music_event_bot.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -100,33 +101,22 @@ class RequestEventParser:
         import anthropic
 
         try:
-            response = await client.messages.create(
+            text = await request_json(
+                client,
                 model=self.settings.genre_map_model,
-                max_tokens=1000,
+                purpose="Event request extraction",
+                max_tokens=4000,
                 system=(
                     "You extract concert details from Discord conversations for "
                     "an event bot. Be literal; never invent details the "
                     "conversation does not support."
                 ),
-                messages=[
-                    {
-                        "role": "user",
-                        "content": _prompt(request_text, context, now, page_text),
-                    }
-                ],
-                output_config={"format": {"type": "json_schema", "schema": _SCHEMA}},
+                prompt=_prompt(request_text, context, now, page_text),
+                schema=_SCHEMA,
             )
         except anthropic.APIError as exc:
             logger.warning("Event request extraction failed: %s", exc)
             return None
-        if response.stop_reason in ("refusal", "max_tokens"):
-            logger.warning(
-                "Event request extraction stopped early (%s)", response.stop_reason
-            )
-            return None
-        text = next(
-            (block.text for block in response.content if block.type == "text"), None
-        )
         if text is None:
             return None
         try:

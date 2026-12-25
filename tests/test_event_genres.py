@@ -122,6 +122,7 @@ class _FakeMessages:
 class _FakeClient:
     def __init__(self, payload: dict[str, Any]) -> None:
         self.messages = _FakeMessages(payload)
+        self.beta = type("Beta", (), {"messages": self.messages})()
 
 
 @pytest.mark.asyncio

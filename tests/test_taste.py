@@ -345,6 +345,7 @@ class FakeAnthropicClient:
             return self._response
 
         self.messages = SimpleNamespace(create=create)
+        self.beta = SimpleNamespace(messages=self.messages)
 
 
 class TestGenreTagMapper:
@@ -377,7 +378,7 @@ class TestGenreTagMapper:
         # Requested but unreturned tags become empty mappings, not retries.
         assert result["witch house"] == ((), ())
         assert "not requested" not in result
-        assert client.calls[0]["model"] == "claude-sonnet-5"
+        assert client.calls[0]["model"] == "claude-sonnet-5-6"
         assert client.calls[0]["output_config"]["format"]["type"] == "json_schema"
 
     async def test_refusal_skips_chunk(self, tmp_path: Path) -> None:

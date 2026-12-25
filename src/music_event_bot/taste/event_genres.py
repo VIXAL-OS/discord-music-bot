@@ -22,6 +22,7 @@ import logging
 import re
 from typing import Any
 
+from music_event_bot.claude_json import request_json
 from music_event_bot.config import Settings
 from music_event_bot.domain.normalization import normalize_text
 
@@ -247,35 +248,25 @@ class EventGenreClassifier:
         for start in range(0, len(entries), _LLM_BATCH_SIZE):
             chunk = entries[start : start + _LLM_BATCH_SIZE]
             try:
-                response = await client.messages.create(
+                text = await request_json(
+                    client,
                     model=self.settings.genre_map_model,
-                    max_tokens=4000,
+                    purpose=f"Event genre classification of {len(chunk)} events",
+                    max_tokens=8000,
                     system=(
                         "You classify live music events for a Discord community's "
                         "announcement bot, which routes each event to genre-specific "
                         "channels. A wrong genre pings the wrong people, so prefer "
                         "returning nothing to guessing."
                     ),
-                    messages=[
-                        {"role": "user", "content": _prompt(chunk, self.vocabulary)}
-                    ],
-                    output_config={"format": {"type": "json_schema", "schema": _schema()}},
+                    prompt=_prompt(chunk, self.vocabulary),
+                    schema=_schema(),
                 )
             except anthropic.APIError as exc:
                 logger.warning(
                     "Event genre classification failed for %d events: %s", len(chunk), exc
                 )
                 continue
-            if response.stop_reason in {"refusal", "max_tokens"}:
-                logger.warning(
-                    "Event genre classification returned %s; skipping chunk of %d",
-                    response.stop_reason,
-                    len(chunk),
-                )
-                continue
-            text = next(
-                (block.text for block in response.content if block.type == "text"), None
-            )
             if text is None:
                 continue
             results.update(self._parse(text, {entry["id"] for entry in chunk}))

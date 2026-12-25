@@ -213,7 +213,7 @@ class Settings(BaseSettings):
     umbrella_genres_extra: str = ""
 
     anthropic_api_key: SecretStr | None = None
-    genre_map_model: str = "claude-sonnet-5"
+    genre_map_model: str = "claude-sonnet-5-6"
 
     @field_validator("default_timezone")
     @classmethod

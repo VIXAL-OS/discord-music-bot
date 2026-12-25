@@ -320,7 +320,7 @@ At startup the bot fetches the top tags for each profile artist (weight ≥ `MUS
 
 ### Claude genre mapping (optional)
 
-Niche tags rarely match Ticketmaster's broad genre labels, so an optional mapping step sends each **distinct, never-seen** tag to Claude (`MUSICBOT_GENRE_MAP_MODEL`, default `claude-sonnet-5`) once:
+Niche tags rarely match Ticketmaster's broad genre labels, so an optional mapping step sends each **distinct, never-seen** tag to Claude (`MUSICBOT_GENRE_MAP_MODEL`, default `claude-sonnet-5-6`) once:
 
 ```dotenv
 MUSICBOT_ANTHROPIC_API_KEY=...
