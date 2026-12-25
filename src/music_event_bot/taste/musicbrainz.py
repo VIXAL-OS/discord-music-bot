@@ -24,6 +24,9 @@ class MusicbrainzTagFetcher:
     """
 
     source = "musicbrainz"
+    # MusicBrainz answers 503 when its search servers are busy or think the
+    # caller is too fast, and asks clients to back off and try again.
+    busy_retry_seconds = 3.0
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
         self.settings = settings
@@ -36,11 +39,13 @@ class MusicbrainzTagFetcher:
             timeout=httpx.Timeout(15.0), headers={"User-Agent": _USER_AGENT}
         )
         try:
+            params = {"query": f'artist:"{artist}"', "fmt": "json", "limit": "1"}
             await self._respect_rate_limit()
-            response = await client.get(
-                _API_URL,
-                params={"query": f'artist:"{artist}"', "fmt": "json", "limit": "1"},
-            )
+            response = await client.get(_API_URL, params=params)
+            if response.status_code == 503:
+                await asyncio.sleep(self.busy_retry_seconds)
+                self._last_request_at = asyncio.get_running_loop().time()
+                response = await client.get(_API_URL, params=params)
             response.raise_for_status()
             payload = response.json()
         finally:

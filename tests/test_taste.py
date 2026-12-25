@@ -14,9 +14,13 @@ from spotipy.exceptions import SpotifyException
 from music_event_bot.config import Settings
 from music_event_bot.domain.models import TasteProfile
 from music_event_bot.storage.repositories import EventRepository
-from music_event_bot.taste.enrichment import TasteEnricher, default_tag_fetcher
+from music_event_bot.taste.enrichment import (
+    TasteEnricher,
+    default_fallback_fetcher,
+    default_tag_fetcher,
+)
 from music_event_bot.taste.genre_mapping import GenreTagMapper
-from music_event_bot.taste.lastfm import LastfmTagFetcher
+from music_event_bot.taste.lastfm import LastfmTagFetcher, TagSourceRefused
 from music_event_bot.taste.musicbrainz import MusicbrainzTagFetcher
 from music_event_bot.taste.spotify import build_profile_from_spotify
 
@@ -662,3 +666,141 @@ class TestTasteEnricher:
         enriched = await enricher.enrich(TasteProfile(artists=("Coil",)))
         assert fetcher.calls == ["Coil"]
         assert "darkwave" in enriched.genres
+
+
+class RefusingFetcher:
+    """Last.fm without a Pro subscription: every call is turned away."""
+
+    source = "lastfm"
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def top_tags(self, artist: str) -> list[tuple[str, int]]:
+        self.calls.append(artist)
+        raise TagSourceRefused("Pro Required (error 33)")
+
+
+class TestRefusedTagSource:
+    @respx.mock
+    async def test_lastfm_without_pro_is_a_refusal_that_hides_the_key(
+        self, tmp_path: Path
+    ) -> None:
+        settings = Settings(
+            _env_file=None, database_path=tmp_path / "db.sqlite3", lastfm_api_key="s3cretkey"
+        )
+        respx.get("https://ws.audioscrobbler.com/2.0/").mock(
+            return_value=httpx.Response(
+                403, json={"message": "Pro Required - subscribe to call this method", "error": 33}
+            )
+        )
+        with pytest.raises(TagSourceRefused) as refused:
+            await LastfmTagFetcher(settings).top_tags("Coil")
+        assert "Pro Required" in str(refused.value)
+        assert "error 33" in str(refused.value)
+        assert "s3cretkey" not in str(refused.value)
+
+    def test_musicbrainz_backs_up_a_configured_lastfm_key(self, tmp_path: Path) -> None:
+        with_key = Settings(
+            _env_file=None, database_path=tmp_path / "db.sqlite3", lastfm_api_key="key"
+        )
+        assert isinstance(default_fallback_fetcher(with_key), MusicbrainzTagFetcher)
+        # Without a key MusicBrainz is already the main source.
+        assert default_fallback_fetcher(Settings(_env_file=None)) is None
+        switched_off = Settings(_env_file=None, lastfm_api_key="key", musicbrainz_enabled=False)
+        assert default_fallback_fetcher(switched_off) is None
+
+    async def test_refused_source_hands_never_tagged_artists_to_the_fallback(
+        self,
+        repository: EventRepository,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        settings = Settings(
+            _env_file=None,
+            database_path=tmp_path / "refused.sqlite3",
+            lastfm_api_key="key",
+            lastfm_tag_cache_days=30,
+        )
+        # Coil was tagged by Last.fm long ago; Swans is new to the profile.
+        await repository.store_artist_tags("coil", [("darkwave", 60)], "lastfm")
+        await TestTasteEnricher._backdate_fetch(repository, "coil")
+        primary = RefusingFetcher()
+        fallback = StubFetcher({"Swans": [("no wave", 4)], "Coil": [("wrong coil", 9)]})
+        fallback.source = "musicbrainz"
+        enricher = TasteEnricher(
+            settings, repository, fetcher=primary, mapper=StubMapper({}), fallback=fallback
+        )
+        profile = TasteProfile(artists=("Coil", "Swans"))
+
+        with caplog.at_level("WARNING"):
+            enriched = await enricher.enrich(profile)
+
+        # One refused call is enough; the rest of the list is not tried.
+        assert primary.calls == ["Coil"]
+        # Only the artist with no tags at all goes to the fallback.
+        assert fallback.calls == ["Swans"]
+        assert {"darkwave", "no wave"} <= set(enriched.genres)
+        assert "wrong coil" not in enriched.genres
+        assert "lastfm refused tag lookups (Pro Required (error 33))" in caplog.text
+
+        # The fallback's answer is cached like any other fetch.
+        await enricher.enrich(profile)
+        assert fallback.calls == ["Swans"]
+
+    async def test_failed_fetch_is_logged_without_the_api_key(
+        self,
+        repository: EventRepository,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        class BrokenFetcher:
+            source = "lastfm"
+
+            async def top_tags(self, artist: str) -> list[tuple[str, int]]:
+                raise httpx.HTTPError(
+                    "Server error '500' for url "
+                    "'https://ws.audioscrobbler.com/2.0/?artist=Coil&api_key=s3cretkey&format=json'"
+                )
+
+        settings = Settings(
+            _env_file=None, database_path=tmp_path / "broken.sqlite3", lastfm_api_key="key"
+        )
+        enricher = TasteEnricher(
+            settings, repository, fetcher=BrokenFetcher(), mapper=StubMapper({})
+        )
+        with caplog.at_level("WARNING"):
+            await enricher.enrich(TasteProfile(artists=("Coil",)))
+
+        assert "lastfm tag fetch failed for 'Coil'" in caplog.text
+        assert "api_key=[hidden]&format=json" in caplog.text
+        assert "s3cretkey" not in caplog.text
+
+
+class TestMusicbrainzBusy:
+    @respx.mock
+    async def test_a_busy_answer_is_retried_once(self, settings: Settings) -> None:
+        route = respx.get("https://musicbrainz.org/ws/2/artist").mock(
+            side_effect=[
+                httpx.Response(503),
+                httpx.Response(
+                    200,
+                    json={"artists": [{"score": 100, "tags": [{"name": "Doom Jazz", "count": 3}]}]},
+                ),
+            ]
+        )
+        fetcher = MusicbrainzTagFetcher(settings)
+        fetcher.busy_retry_seconds = 0
+        assert await fetcher.top_tags("Bohren") == [("doom jazz", 3)]
+        assert route.call_count == 2
+
+    @respx.mock
+    async def test_still_busy_after_the_retry_is_an_error(self, settings: Settings) -> None:
+        route = respx.get("https://musicbrainz.org/ws/2/artist").mock(
+            return_value=httpx.Response(503)
+        )
+        fetcher = MusicbrainzTagFetcher(settings)
+        fetcher.busy_retry_seconds = 0
+        with pytest.raises(httpx.HTTPStatusError):
+            await fetcher.top_tags("Bohren")
+        assert route.call_count == 2

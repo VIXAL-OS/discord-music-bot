@@ -308,7 +308,7 @@ A refresh token issued before the Liked Songs import only carries `user-top-read
 
 ### Last.fm niche genre tags (optional)
 
-RateYourMusic has no public API and prohibits scraping, so niche genre coverage comes from the Last.fm API instead — its community tags use the same vocabulary. Create a free API key at <https://www.last.fm/api/account/create> (no listening history or scrobbling required; tags are global per-artist community data) and set:
+RateYourMusic has no public API and prohibits scraping, so niche genre coverage comes from the Last.fm API instead — its community tags use the same vocabulary. Create an API key at <https://www.last.fm/api/account/create> (no listening history or scrobbling required; tags are global per-artist community data) and set it as below. Since 1 December 2026 Last.fm answers a key only while its owner has an active Last.fm Pro subscription; without one every call returns error 33 ("Pro Required") and the bot falls back to MusicBrainz as described under the fallback note.
 
 ```dotenv
 MUSICBOT_LASTFM_API_KEY=...
@@ -316,7 +316,7 @@ MUSICBOT_LASTFM_API_KEY=...
 
 At startup the bot fetches the top tags for each profile artist (weight ≥ `MUSICBOT_LASTFM_MIN_TAG_WEIGHT`, up to `MUSICBOT_LASTFM_MAX_TAGS_PER_ARTIST` per fetch, junk tags like "seen live" filtered out) and stores them in SQLite. Tag storage is **append-only**: every `MUSICBOT_LASTFM_TAG_CACHE_DAYS` days (default 90) an artist's tags are re-fetched and merged into the stored set, so an artist whose style evolves accumulates both their old and new genres — nothing is ever forgotten, and an empty or failed refresh cannot lose history. Set the interval to `0` to fetch each artist exactly once instead. The tags join the taste profile's genres directly.
 
-**MusicBrainz fallback:** when no Last.fm key is configured, artist tags come from the MusicBrainz search API instead — no account or key required (`MUSICBOT_MUSICBRAINZ_ENABLED`, default true). MusicBrainz tags are sparser and more conservative than Last.fm's, and its etiquette limits requests to one per second, so the first tag fetch for a large profile takes a few minutes. Tags from both sources share the same append-only cache; adding a Last.fm key later upgrades the source without losing anything already stored.
+**MusicBrainz fallback:** when no Last.fm key is configured, artist tags come from the MusicBrainz search API instead — no account or key required (`MUSICBOT_MUSICBRAINZ_ENABLED`, default true). The same fallback applies when Last.fm refuses a configured key: the bot stops asking Last.fm for that run, logs the reason once, and fetches MusicBrainz tags for the artists Last.fm has never tagged. Artists that already hold Last.fm tags keep them untouched. MusicBrainz tags are sparser and more conservative than Last.fm's, and its etiquette limits requests to one per second, so the first tag fetch for a large profile takes a few minutes. Tags from both sources share the same append-only cache; adding a Last.fm key later upgrades the source without losing anything already stored.
 
 ### Claude genre mapping (optional)
 

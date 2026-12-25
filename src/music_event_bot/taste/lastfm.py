@@ -67,11 +67,31 @@ JUNK_TAGS = frozenset(
 )
 
 
+class TagSourceRefused(Exception):
+    """A tag source turned the request away for a reason no retry will fix.
+
+    The message is the source's own explanation and never holds a request
+    URL, so it is safe to log.
+    """
+
+
+def _refusal_reason(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and payload.get("message"):
+        return f"{payload['message']} (error {payload.get('error', '?')})"
+    return f"HTTP {response.status_code}"
+
+
 class LastfmTagFetcher:
     """Fetch community genre tags for artists from the Last.fm API.
 
-    Tags are global per-artist community data, so no Last.fm account or
-    scrobble history is required — only an API key.
+    Tags are global per-artist community data, so no scrobble history is
+    required, only an API key. Since 1 December 2026 the key's owner needs an
+    active Last.fm Pro subscription: without one every method answers 403
+    with error 33, which is raised as TagSourceRefused.
     """
 
     source = "lastfm"
@@ -99,6 +119,10 @@ class LastfmTagFetcher:
                     "format": "json",
                 },
             )
+            if response.status_code in (401, 403):
+                # The key itself is turned away (no Pro subscription, invalid
+                # or suspended), so asking about the next artist cannot work.
+                raise TagSourceRefused(_refusal_reason(response))
             response.raise_for_status()
             payload = response.json()
         finally:
