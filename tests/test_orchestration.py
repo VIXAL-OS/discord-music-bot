@@ -678,3 +678,56 @@ async def test_discovery_runs_without_a_publisher(complete_event) -> None:
     summary = await orchestrator.run()
 
     assert summary.artwork_found == 1
+
+
+@pytest.mark.asyncio
+async def test_far_shows_from_bulk_sources_need_an_artist_match() -> None:
+    """Past artist_only_beyond_miles a genre match no longer carries a bulk show."""
+
+    def show(event_id: str, lat: float | None, lon: float | None, artist: str) -> DiscoveredEvent:
+        return DiscoveredEvent(
+            source_name="fixture",
+            source_event_id=event_id,
+            title=f"{artist} live ({event_id})",
+            artist=artist,
+            genres=("grindcore",),
+            venue_latitude=lat,
+            venue_longitude=lon,
+        )
+
+    events = [
+        show("philly-genre", 39.95, -75.17, "Somebody Else"),  # ~257 mi from home
+        show("philly-artist", 39.95, -75.17, "Followed Band"),
+        show("cleveland-genre", 41.50, -81.69, "Somebody Else"),  # ~115 mi
+        show("columbus-genre", 39.99, -83.01, "Somebody Else"),  # ~160 home, ~105 hub
+        show("unpinned-genre", None, None, "Somebody Else"),
+    ]
+    profile = TasteProfile(artists=("Followed Band",), genres=("grindcore",))
+
+    async def stored(*, bulk: bool, **overrides: Any) -> tuple[list[str], int]:
+        repository = RecordingRepository()
+        orchestrator = DiscoveryOrchestrator(
+            Settings(_env_file=None, **overrides),
+            cast(EventRepository, repository),
+            [StaticSource("fixture", events, requires_affinity=bulk)],
+            profile,
+        )
+        summary = await orchestrator.run()
+        return (
+            [event.source_event_id for event, _ in repository.upserts],
+            summary.ignored_far_without_artist,
+        )
+
+    everything = [event.source_event_id for event in events]
+    # Off by default, and never applied to a curated feed.
+    assert await stored(bulk=True) == (everything, 0)
+    assert await stored(bulk=False, artist_only_beyond_miles=150) == (everything, 0)
+    # Home alone: Philadelphia and Columbus are both past 150 miles.
+    assert await stored(bulk=True, artist_only_beyond_miles=150) == (
+        ["philly-artist", "cleveland-genre", "unpinned-genre"],
+        2,
+    )
+    # A hub brings Columbus back inside; Philadelphia is far from both.
+    assert await stored(
+        bulk=True, artist_only_beyond_miles=150, hubs='{"akron-canton": null}'
+    ) == (["philly-artist", "cleveland-genre", "columbus-genre", "unpinned-genre"], 1)

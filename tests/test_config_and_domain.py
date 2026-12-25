@@ -509,3 +509,10 @@ def test_hubs_parse_and_reject_unknown_metros() -> None:
     for bad in ('{"atlantis": 42}', "[]", "not json"):
         with pytest.raises(ValueError):
             Settings(_env_file=None, hubs=bad)
+
+
+def test_artist_only_distance_defaults_off_and_rejects_negatives() -> None:
+    assert Settings(_env_file=None).artist_only_beyond_miles == 0
+    assert Settings(_env_file=None, artist_only_beyond_miles=150).artist_only_beyond_miles == 150
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, artist_only_beyond_miles=-1)

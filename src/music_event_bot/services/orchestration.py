@@ -15,6 +15,7 @@ from music_event_bot.domain.models import (
     DiscoveredEvent,
     EventRecord,
     EventStatus,
+    ScoreResult,
     TasteProfile,
 )
 from music_event_bot.domain.normalization import normalize_text, normalize_venue
@@ -51,6 +52,33 @@ def _within_travel_radius(
         return True
     venue_point = GeoPoint(event.venue_latitude, event.venue_longitude)
     return haversine_miles(home, venue_point) <= max_radius_miles
+
+
+def _far_without_artist(
+    event: DiscoveredEvent,
+    score: ScoreResult,
+    points: tuple[GeoPoint, ...],
+    beyond_miles: int,
+) -> bool:
+    """True for a long drive from everywhere to see nobody the profile follows.
+
+    Measured on ten weeks of review decisions: bulk-source shows more than 150
+    miles from home and the hub that matched on genre alone were approved 3
+    times and rejected 345 times, which was 45% of every rejection. Somebody
+    travels that far for an artist, not for a genre tag.
+
+    Distance is to the nearest of `points` (home and each hub), so a show that
+    is close to any covered metro is left alone. As in _within_travel_radius,
+    a venue without coordinates is kept.
+    """
+    if beyond_miles <= 0:
+        return False
+    if event.venue_latitude is None or event.venue_longitude is None:
+        return False
+    if any(reason.startswith("artist match:") for reason in score.reasons):
+        return False
+    venue_point = GeoPoint(event.venue_latitude, event.venue_longitude)
+    return all(haversine_miles(point, venue_point) > beyond_miles for point in points)
 
 
 _ZIP_CODE = re.compile(r"\b\d{5}\b")
@@ -152,6 +180,7 @@ class DiscoverySummary:
     genres_assigned: int = 0
     ignored_out_of_radius: int = 0
     blocked_artists: int = 0
+    ignored_far_without_artist: int = 0
 
 
 class PublishedEventSync(Protocol):
@@ -268,7 +297,11 @@ class DiscoveryOrchestrator:
             default_event_duration_minutes=self.settings.default_event_duration_minutes,
         )
         discovered = created = sources_added = ignored = artwork_found = 0
-        out_of_radius = blocked = 0
+        out_of_radius = blocked = far_without_artist = 0
+        coverage_points = (
+            self.settings.home_point,
+            *(hub.metro.center for hub in self.settings.hub_list),
+        )
         errors: dict[str, str] = {}
         source_diagnostics: dict[str, object] = {}
         # Artwork is written only once every source has run: a venue's house image
@@ -337,6 +370,16 @@ class DiscoveryOrchestrator:
                     home=self.settings.home_point,
                     max_travel_radius_miles=self.settings.max_travel_radius_miles,
                 )
+                # Only the bulk sources: a far-off show in a curated feed is
+                # one somebody chose to add.
+                if not curated and _far_without_artist(
+                    event,
+                    score,
+                    coverage_points,
+                    self.settings.artist_only_beyond_miles,
+                ):
+                    far_without_artist += 1
+                    continue
                 # Every automated source passes the taste gate — curated feeds
                 # included. Manual submissions and @mention requests reach
                 # review directly without going through discovery.
@@ -449,6 +492,7 @@ class DiscoveryOrchestrator:
             genres_assigned=genres_assigned,
             ignored_out_of_radius=out_of_radius,
             blocked_artists=blocked,
+            ignored_far_without_artist=far_without_artist,
         )
         await self.repository.record_job_run(
             "discovery",
@@ -460,6 +504,7 @@ class DiscoveryOrchestrator:
                 "sources_added": sources_added,
                 "ignored_below_score": ignored,
                 "ignored_out_of_radius": out_of_radius,
+                "ignored_far_without_artist": far_without_artist,
                 "blocked_artists": blocked,
                 "artwork_found": artwork_found,
                 "genres_assigned": genres_assigned,

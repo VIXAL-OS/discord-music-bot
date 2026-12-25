@@ -139,6 +139,11 @@ class Settings(BaseSettings):
     home_latitude: float = 40.4406
     home_longitude: float = -79.9959
     max_travel_radius_miles: int = 350
+    # Past this many miles from home and from every hub, the bulk sources
+    # (Ticketmaster, arcane.city) keep a show only when an artist in the taste
+    # profile is on the bill; a genre match alone no longer carries it that
+    # far. Curated feeds and shows without coordinates are unaffected. 0 = off.
+    artist_only_beyond_miles: int = 0
     ticketmaster_cell_radius_miles: int = 90
     discovery_latitude: float | None = None
     discovery_longitude: float | None = None
@@ -234,6 +239,13 @@ class Settings(BaseSettings):
     def validate_positive(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("Value must be greater than zero")
+        return value
+
+    @field_validator("artist_only_beyond_miles")
+    @classmethod
+    def validate_not_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("Value must be zero or greater")
         return value
 
     @field_validator("minimum_match_score", "minimum_affinity_score", "lastfm_min_tag_weight")
